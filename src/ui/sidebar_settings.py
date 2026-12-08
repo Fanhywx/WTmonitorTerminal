@@ -5,10 +5,11 @@ from PySide6.QtWidgets import (
     QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from ..agent.fitting import ACTIVITY_FILL_RANGE, FOLLOW_ZOOM_RANGE
+from ..agent.fitting import FOLLOW_ZOOM_RANGE
 from ..agent.live_maps import MAP_MODES
 from ..agent.uiprefs import WINDOW_LAYOUTS
 from ..i18n import LANGUAGES, tr
+from .heatmap_panel import HeatmapPanel
 from .overlay import ITEM_LABELS
 
 
@@ -105,22 +106,15 @@ class SidebarSettings(QScrollArea):
             self.map_mode = map_mode_combo(win, "desktop")
             self._field(group, tr("战局地图"), self.map_mode)
 
+            group = self._group(layout, tr("热力图叠加"))
+            self.heatmap_panel = HeatmapPanel(win)
+            group.addWidget(self.heatmap_panel)
+
             group = self._group(layout, tr("视角"))
             self._check(group, "fixed_crop", tr("固定裁切"), lambda: mv.fixed_crop, mv.set_fixed_crop)
-            self.checks["fixed_crop"].setToolTip(tr("按游戏地图的实际范围和每格米数裁切，保留边缘的不完整网格。"))
-            self._check(group, "activity_fit", tr("自动放大地图"),
-                        mv.activity_fit_enabled, lambda on: self._fit(on))
-            self.activity_fill_spin = QSpinBox()
-            self.activity_fill_spin.setRange(*(round(limit * 100) for limit in ACTIVITY_FILL_RANGE))
-            self.activity_fill_spin.setSuffix("%")
-            self.activity_fill_spin.setValue(round(mv.activity_fill * 100))
-            self.activity_fill_spin.setToolTip(tr("任务范围占可视正方形边长的比例。数值越大，地图放得越近。"))
-            self.activity_fill_spin.valueChanged.connect(lambda percent: win.set_activity_fill(percent / 100))
-            self._field(group, tr("自动放大比例"), self.activity_fill_spin)
-            self._check(group, "activity_edge_pan", tr("靠近边缘时平移"),
-                        lambda: win.ui_prefs.activity_edge_pan, win.set_activity_edge_pan)
-            self.checks["activity_edge_pan"].setToolTip(
-                tr("自动放大地图时，玩家靠近视口边缘便平移地图，保持当前放大比例。"))
+            self.checks["fixed_crop"].setToolTip(
+                tr("按游戏地图的实际范围和每格米数裁切，保留边缘的不完整网格。"
+                   "玩家靠近边缘时按需平移，优先保留完整战区。"))
 
             self._check(group, "follow_player", tr("跟随玩家"), lambda: mv.settings.follow_player,
                         mv.set_follow_player)
@@ -199,6 +193,8 @@ class SidebarSettings(QScrollArea):
         layout.addLayout(row)
 
     def refresh(self):
+        if hasattr(self, "heatmap_panel"):
+            self.heatmap_panel.refresh()
         if hasattr(self, "translation_status"):
             self.translation_status.setText(self.win._chat_status if self.win.ui_prefs.chat_translation
                                             else tr("已关闭"))
@@ -210,12 +206,6 @@ class SidebarSettings(QScrollArea):
         for key, check in self.checks.items():
             blocker = QSignalBlocker(check)
             check.setChecked(bool(self.bindings[key]()))
-            if key == "activity_fit":
-                view = self.win.map_view
-                available = view.activity_fit_available()
-                check.setEnabled(available)
-                check.setToolTip("" if available else
-                                 tr("显示空战地图时停用" if view.air_map_active else "驾驶飞机时停用"))
             del blocker
 
     def _vehicle(self, key, on):
@@ -228,8 +218,3 @@ class SidebarSettings(QScrollArea):
             with QSignalBlocker(self.language_combo):
                 self.language_combo.setCurrentIndex(
                     self.language_combo.findData(self.win.ui_prefs.language))
-
-    def _fit(self, on):
-        mv = self.win.map_view
-        if mv.activity_fit_enabled() != on:
-            mv.toggle_activity_fit()

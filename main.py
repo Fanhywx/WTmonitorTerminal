@@ -26,16 +26,16 @@ def resource_root() -> Path:
 def ensure_config() -> Path:
     """保证 exe 旁边有一份可编辑的 config.yaml: 首次运行从包内拷出来。"""
     cfg = ROOT / "config.yaml"
+    bundled = resource_root() / "config.yaml"
+    if not bundled.is_file():
+        bundled = resource_root() / "config.example.yaml"
     if not cfg.is_file():
-        bundled = resource_root() / "config.yaml"
-        if not bundled.is_file() and bundled != cfg:
-            bundled = resource_root() / "config.example.yaml"
         if bundled.is_file() and bundled != cfg:
             try:
                 shutil.copyfile(bundled, cfg)
             except OSError:
                 pass                      # 拷不出来就用包内那份(只读), 不阻断启动
-    return cfg if cfg.is_file() else resource_root() / "config.yaml"
+    return cfg if cfg.is_file() else bundled
 
 
 ROOT = app_root()

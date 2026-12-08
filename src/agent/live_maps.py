@@ -1,6 +1,6 @@
 """The two map views observed during the current battle."""
 from dataclasses import dataclass, field, replace
-from math import isfinite, hypot
+from math import ceil, hypot, isfinite
 
 from .mapinfo import MapInfo
 from .mapobj import MapObj
@@ -19,6 +19,17 @@ def map_geometry(info):
     width, height = x_max - x, y - y_min
     if all(map(isfinite, (x, y, width, height))) and width > 0 and height > 0:
         return x, y, width, height
+    return None
+
+
+def task_crop_bounds(bounds):
+    if not isinstance(bounds, (list, tuple)) or len(bounds) != 4:
+        return None
+    if not all(type(value) in (int, float) and isfinite(value) for value in bounds):
+        return None
+    left, top, right, bottom = bounds
+    if 0 <= left < right <= 1 and 0 <= top < bottom <= 1:
+        return left, top, right, bottom
     return None
 
 
@@ -43,6 +54,52 @@ def map_grid_bounds(info):
     left = min(max(0.0, left), 1.0 - view_width)
     top = min(max(0.0, top), 1.0 - view_height)
     return left, top, left + view_width, top + view_height
+
+
+@dataclass(frozen=True)
+class FixedMapFrame:
+    bounds: tuple[float, float, float, float]
+    playable: tuple[float, float, float, float] | None = None
+    first_column: int = 0
+    first_row: int = 0
+
+
+# These Conquest #1 layouts have rectangular 8111 bounds, but the game's HUD
+# centers them in a square, as verified by matching terrain in the screenshots.
+_SQUARE_CROP_BOUNDS = {
+    "avg_container_port": (.485099, .281604, .705239, .721057),
+    "avg_hurtgen": (.3454, .3701, .7814, .7008),
+}
+
+
+def fixed_map_frame(info, public_level=None):
+    bounds = map_grid_bounds(info)
+    if bounds is None:
+        return None
+    expected = _SQUARE_CROP_BOUNDS.get(public_level)
+    if (expected is None or info.hud_type != 1
+            or any(abs(step - 250) > 1e-3 or not isfinite(step) for step in info.grid_steps)
+            or any(abs(actual - target) > .006 for actual, target in zip(bounds, expected))):
+        return FixedMapFrame(bounds)
+
+    left, top, right, bottom = bounds
+    _, _, width, height = map_geometry(info)
+    world_width, world_height = (right - left) * width, (bottom - top) * height
+    side = max(world_width, world_height)
+    pad_x = (side - world_width) / 2
+    pad_y = (side - world_height) / 2
+    is_port = public_level == "avg_container_port"
+    if (is_port and not pad_x) or (not is_port and not pad_y):
+        return FixedMapFrame(bounds)
+    outer = (left - pad_x / width, top - pad_y / height,
+             right + pad_x / width, bottom + pad_y / height)
+    if min(outer) < 0 or max(outer) > 1:
+        return FixedMapFrame(bounds)
+    # Preserve the lattice and count the first partial cells as column 1 and row a.
+    column = -ceil(pad_x / info.grid_steps[0])
+    row = -ceil(pad_y / info.grid_steps[1])
+    playable = bounds if is_port else None
+    return FixedMapFrame(outer, playable, column, row)
 
 
 def project_points(objects, source, target):
@@ -75,6 +132,7 @@ class LiveMap:
     segments: tuple[MapObj, ...] = ()
     task: object = None
     player_trails: dict = field(default_factory=dict)
+    public_level: str | None = None
 
     @property
     def kind(self):
@@ -90,13 +148,13 @@ class LiveMaps:
         self.vehicle = None
         self.ground_battle = False
 
-    def set_image(self, image, scene, info):
+    def set_image(self, image, scene, info, public_level=None):
         if not scene or info is None or not info.valid:
             return
-        if self.current is not None and (
-                self.current.image is image and self.current.scene == scene and self.current.info == info):
+        if self.current is not None and (self.current.image is image and self.current.scene == scene
+                and self.current.info == info and self.current.public_level == public_level):
             return
-        entry = LiveMap(image, scene, info)
+        entry = LiveMap(image, scene, info, public_level=public_level)
         if entry.kind == "ground":
             self.ground_battle = True
         previous = self.by_kind.get(entry.kind)

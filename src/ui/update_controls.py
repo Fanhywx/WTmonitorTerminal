@@ -46,7 +46,8 @@ def notes_dialog(window, title, summary, notes):
 
 class UpdateButton(QPushButton):
     def __init__(self, window, resources, version):
-        super().__init__(tr("检查更新"), window)
+        self.notes_only = updater.version_key(version) == (9, 9, 9)
+        super().__init__(tr("最新更新日志") if self.notes_only else tr("检查更新"), window)
         self.window = window
         self.resources = resources
         self.version = version
@@ -62,8 +63,9 @@ class UpdateButton(QPushButton):
         self.timer = QTimer(self)
         self.timer.setInterval(120)
         self.timer.timeout.connect(self._poll)
-        QTimer.singleShot(6000, self._background_check)
-        QTimer.singleShot(800, self._report_previous_failure)
+        if not self.notes_only:
+            QTimer.singleShot(6000, self._background_check)
+            QTimer.singleShot(800, self._report_previous_failure)
 
     def _show_menu(self, position):
         menu = QMenu(self)
@@ -126,7 +128,10 @@ class UpdateButton(QPushButton):
                 QDesktopServices.openUrl(QUrl(updater.RELEASE_URL if clicked == github else updater.QUARK_URL))
 
     def _clicked(self):
-        if self.phase == "download":
+        if self.notes_only:
+            if not self.phase:
+                self._start("notes", updater.latest_release_notes, True)
+        elif self.phase == "download":
             if QMessageBox.question(self.window, tr("软件更新"), tr("取消下载此次更新？")) == QMessageBox.StandardButton.Yes:
                 self.cancel.set()
                 self.setText(tr("正在取消…"))
@@ -143,8 +148,8 @@ class UpdateButton(QPushButton):
         self.phase = phase
         self.manual = manual
         self.cancel.clear()
-        self.setText(tr("检查中…") if phase == "check" else tr("下载中…"))
-        self.setEnabled(phase != "check")
+        self.setText(tr("下载中…") if phase == "download" else tr("检查中…"))
+        self.setEnabled(phase == "download")
         self.timer.start()
 
         def worker():
@@ -227,7 +232,19 @@ class UpdateButton(QPushButton):
                     self.setText(tr('下载 {0}%', seen * 100 // size) if size else tr("正在验证…"))
                 continue
             phase, manual = self.phase, self.manual
-            if kind == "result" and phase == "check":
+            if phase == "notes":
+                self._idle()
+                if kind == "result":
+                    tag, notes = value
+                    dialog, buttons = notes_dialog(
+                        self.window, tr("最新更新日志"),
+                        tr("公开版 {0} · 当前版本 {1}", tag, self.version), notes or tr(updater.NO_NOTES),
+                    )
+                    buttons.addButton(QDialogButtonBox.StandardButton.Close)
+                    dialog.exec()
+                else:
+                    self._message(tr("无法读取最新更新日志。"), str(value), links=True, history=True)
+            elif kind == "result" and phase == "check":
                 self.release = value
                 self._idle()
                 if manual:
@@ -250,7 +267,10 @@ class UpdateButton(QPushButton):
         self.phase = ""
         self.timer.stop()
         self.setEnabled(True)
-        self.setText(tr("安装新版") if self.work else tr("有新版") if self.release else tr("检查更新"))
+        if self.notes_only:
+            self.setText(tr("最新更新日志"))
+        else:
+            self.setText(tr("安装新版") if self.work else tr("有新版") if self.release else tr("检查更新"))
 
     def can_close(self):
         if self.phase == "install":

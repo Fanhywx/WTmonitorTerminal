@@ -8,14 +8,14 @@
 识别结果仅保存在本局内存中。换图时由 MainWindow 重建名单，也可手动导出为文本。
 
 存活判定只用**可证实的时间序证据**，没有证据就是"状态未知"，绝不默认存活：
-    actor 出现在交战行 / 拿嘉奖     → 该时刻存活(在开火)
+    actor 出现在交战行             → 有作战活动
     victim 被"重创/致命攻击/引燃"   → 该时刻仍存活(只是受伤)
     victim 被"击落/击毁/击沉"       → 该时刻阵亡
     「X (机型) 已坠毁。」           → 该时刻阵亡
     「X 已掉线。」                   → 该时刻**离场**(注意: 真机上它几乎总紧跟一次阵亡,
                                       只代表"此刻不在战场", 不等于退出游戏, 之后还可翻回存活)
-取三者时间序最新的那条作为当前状态。单人句(掉线/坠毁/嘉奖)**只更新已存在的人**，
-不凭空把没交过手的人加进名单。
+按局内时间取当前状态。同一秒优先采信掉线和阵亡；补发的嘉奖只补充载具记录。
+单人句(掉线/坠毁/嘉奖)**只更新已存在的人**。
 
 计数口径: `vehicles[model]` 是**提及次数**，不是击杀数 —— 同一条击杀链会连发
 「致命攻击 / 重创 / 的攻击引燃了 / 击落了」多条文案，四句都会记一次机型。载具**集合**不受影响；
@@ -45,9 +45,11 @@ _STATE_PHRASES: tuple[tuple[str, str], ...] = (
 _END_AWARDS = frozenset(("最后一击", "最终赢家", "完成了一击", "最佳小队",
                          "final blow", "last blow", "best squad"))
 
-_VERB_RE = "|".join(re.escape(v) for v in (*_KILL_VERBS, *_DAMAGE_VERBS))
-# 取最左边的动词(同一位置上击杀类优先, 因为 alternation 里击杀动词排在前面)
-_VERB_FIND_RE = re.compile(_VERB_RE)
+# 「重创了」和「重创」含义一致；语气词要随动词消费，避免混进被击者昵称。
+_VERB_FIND_RE = re.compile("|".join(
+    f"(?P<verb>{re.escape(v)})(?:了)?" if v == "重创" else re.escape(v)
+    for v in (*_KILL_VERBS, *_DAMAGE_VERBS)
+))
 _STATE_FIND_RE = re.compile("|".join(re.escape(p) for p, _k in _STATE_PHRASES))
 _STATE_KIND = dict(_STATE_PHRASES)
 _EN_DAMAGE = ("critically damaged", "severely damaged", "set afire", "set on fire", "damaged")
@@ -80,9 +82,6 @@ _NUMBERED_KILL_AWARD = re.compile(
 # 再在每段里取最后一段 (...) 作载具、其之前的部分作名字。
 _KILL_SET = frozenset(_KILL_VERBS)
 _SPACE_RE = re.compile(r"\s+")
-# 名字边界: 战队前缀与昵称之间必须是"非文字"字符, 否则 ExamplePilot2 会被当成我
-_WORD_RE = re.compile(r"[0-9A-Za-z一-鿿]")
-
 # 状态键 -> 中文标签(面板与导出共用)
 # 击毁后显示「重生中」，明确离场才隐藏。
 STATUS_LABELS: dict[str, str] = {"alive": "存活", "killed": "重生中", "left": "离场", "unknown": "状态未知"}
@@ -95,19 +94,26 @@ def normalize_key(name: str) -> str:
     return _SPACE_RE.sub(" ", clean_text(name or "")).strip().lower()
 
 
-# 战队前缀的写法: ^DEMO^ / [ABC] / =XYZ= / ╍ABC╍ / ╎ABC╎(后两个是战雷特殊符号战队)
+# 嘉奖里的 ^TAG^ 可能写成「⋇ TAG^」。要求分隔空格的格式保留昵称内的标点。
 _CLAN_PREFIX_RE = re.compile(
-    r"^(?:\^[^^]{1,24}\^|\[[^\[\]]{1,24}\]|=+[^=]{1,24}=+|╍[^╍]{1,24}╍|╎[^╎]{1,24}╎)\s*")
+    r"^(?:(?:\^|⋇\s+)[^^\s]{1,24}\^|\[[^\[\]\s]{1,24}\]|=+[^=\s]{1,24}=+"
+    r"|[╍╎][^╍╎\s]{1,24}[╍╎]|┾[^┾┿\s]{1,24}┿|┺[^┺┻\s]{1,24}┻"
+    r"|╀[^╀\s]{1,24}╀|-[^-\s]{1,24}-|\.[^.\s]{1,24}\.|\*[^*\s]{1,24}\*)\s+")
 NAME_LIMIT = 24         # 显示名字符上限，包含联队前缀。
 
 
 def split_clan(name: str) -> tuple[str, str]:
-    """拆成 (战队前缀含其后的空格, 昵称)。名字列已改为整体截断, 这里留给别处/测试用。"""
+    """拆成 (战队前缀含其后的空格, 昵称)。"""
     text = clean_text(name or "").strip()
     m = _CLAN_PREFIX_RE.match(text)
     if not m:
         return "", text
     return m.group(0), text[m.end():]
+
+
+def player_key(name: str) -> str:
+    """同一玩家在 HUD 的不同播报中共用一个档案。"""
+    return normalize_key(split_clan(name)[1])
 
 
 def short_name(name: str, limit: int = NAME_LIMIT, tail: str = "-") -> str:
@@ -125,20 +131,8 @@ def short_name(name: str, limit: int = NAME_LIMIT, tail: str = "-") -> str:
 
 def is_self(name: str, my_nick: str) -> bool:
     """判断文案里的名字是不是"我": 忽略大小写/不可见符/战队前缀。"""
-    a, b = normalize_key(name), normalize_key(my_nick)
-    if not a or not b:
-        return False
-    if a == b:
-        return True
-    return _suffix_match(a, b) or _suffix_match(b, a)
-
-
-def _suffix_match(long: str, short: str) -> bool:
-    """long 以 short 结尾, 且 short 前面是非文字字符(战队前缀的分隔处)。"""
-    if len(long) <= len(short) or not long.endswith(short):
-        return False
-    prev = long[-(len(short) + 1)]
-    return not _WORD_RE.match(prev)
+    key = player_key(my_nick)
+    return bool(key) and player_key(name) == key
 
 
 def _is_player_operand(name: str | None, vehicle: str | None) -> bool:
@@ -270,7 +264,7 @@ def parse_line(text: str) -> CombatEvent | None:
         actor, actor_vehicle = _split_operand(cleaned[:m.start()])
         victim, victim_vehicle = _split_operand(cleaned[m.end():])
         if actor and victim:
-            verb = m.group(0)
+            verb = m["verb"] or m[0]
             return CombatEvent(
                 kind="kill" if verb in _KILL_SET else "damage",
                 actor=actor, actor_vehicle=actor_vehicle, verb=verb,
@@ -313,31 +307,37 @@ class Roster:
         self._entries: dict[str, _Entry] = {}
         self._edges: dict[tuple[str, str, str], int] = {}
         self._pins: dict[str, int] = {}                # 外部证据(击杀↔图标消失关联): key -> ±1
+        self._teammates: set[str] = set()             # 8111 队伍/小队频道报告的发送者
+        self._confirmed_camps: dict[str, int] = {}
         self._camps: dict[str, int] | None = None      # 1=与我同营, -1=敌
         self._seq = 0                                   # 事件到达序, 用于时间序比较
         self._kill_seen: set[tuple[str, str, float]] = set()   # 同一次击杀的多条文案去重
         self._self_vehicle: str | None = None
         # 配置了本人昵称时，开局即把本人加入名单。
         if self.my_nick:
-            me = self._touch(normalize_key(self.my_nick), self.my_nick, 0.0)
-            self._mark(me, "alive", 0.0, 1)
+            me = self._touch(player_key(self.my_nick), self.my_nick, 0.0)
+            self._mark(me, "alive", 0.0, self._seq)
 
     # ---------------------------------------------------------- 采集
     def set_my_nick(self, nickname: str) -> None:
         """中途填写/纠正昵称时重新计算本人关系，保留本局名单与状态。"""
+        old_key = player_key(self.my_nick)
         self.my_nick = nickname.strip()
+        me_key = player_key(self.my_nick)
+        if old_key != me_key:
+            self._self_vehicle = None
         self._camps = None
         self._pins.clear()
         for entry in self._entries.values():
             entry.display = self._preferred_display(entry.display)
             entry.killed_me = entry.killed_by_me = 0
         for actor, victim, _time in self._kill_seen:
-            if self.is_self_name(self._entries[actor].display):
+            if actor == me_key:
                 self._entries[victim].killed_by_me += 1
-            if self.is_self_name(self._entries[victim].display):
+            if victim == me_key:
                 self._entries[actor].killed_me += 1
-        if self.my_nick and not any(self.is_self_name(e.display) for e in self._entries.values()):
-            me = self._touch(normalize_key(self.my_nick), self.my_nick, 0.0)
+        if me_key and me_key not in self._entries:
+            me = self._touch(me_key, self.my_nick, 0.0)
             self._mark(me, "alive", 0.0, self._seq)
 
     def absorb_events(self, events: Iterable[HudEvent]) -> int:
@@ -367,28 +367,31 @@ class Roster:
     def _record_pair(self, ev: CombatEvent, t: float, s: int) -> bool:
         assert ev.actor and ev.victim
         actor_is_player, victim_is_player = ev.actor_is_player, ev.victim_is_player
-        ka, kv = normalize_key(ev.actor), normalize_key(ev.victim)
+        ka, kv = player_key(ev.actor), player_key(ev.victim)
+        player_kill = ev.is_lethal and actor_is_player and victim_is_player and ka != kv
+        kill_key = (ka, kv, t)
+        if player_kill and t > 0 and kill_key in self._kill_seen:
+            return False
         if actor_is_player:
             self._record_participant(ka, ev.actor, ev.actor_vehicle, "alive", t, s)
         if victim_is_player:
             self._record_participant(kv, ev.victim, ev.victim_vehicle,
                                      "dead" if ev.is_lethal else "alive", t, s)
-        if not (actor_is_player and victim_is_player):
+        if not (actor_is_player and victim_is_player) or ka == kv:
             return actor_is_player or victim_is_player
         key = (ka, kv, ev.kind)
         self._edges[key] = self._edges.get(key, 0) + 1
-        if ev.is_lethal:
+        if player_kill and kill_key not in self._kill_seen:
             # 真机同一次击杀会发两条文案(文案相同、id 不同) => 按 (击杀者,被击杀者,时间) 只算一次
-            dk = (ka, kv, t)
-            if dk not in self._kill_seen:
-                self._kill_seen.add(dk)
-                veh = ev.actor_vehicle or "未知载具"
-                ea, e_v = self._entries[ka], self._entries[kv]
-                ea.kills[veh] = ea.kills.get(veh, 0) + 1
-                if self.is_self_name(ev.actor):
-                    e_v.killed_by_me += 1
-                if self.is_self_name(ev.victim):
-                    ea.killed_me += 1
+            self._kill_seen.add(kill_key)
+            veh = ev.actor_vehicle or "未知载具"
+            ea, e_v = self._entries[ka], self._entries[kv]
+            ea.kills[veh] = ea.kills.get(veh, 0) + 1
+            me = player_key(self.my_nick)
+            if ka == me:
+                e_v.killed_by_me += 1
+            if kv == me:
+                ea.killed_me += 1
         self._camps = None                              # 图变了, 染色缓存作废
         return True
 
@@ -396,20 +399,25 @@ class Roster:
                             state: str, t: float, s: int) -> None:
         entry = self._touch(key, name, t)
         assert vehicle
-        entry.vehicles[vehicle] = entry.vehicles.get(vehicle, 0) + 1
-        entry.used_at[vehicle] = (t, s)
+        self._record_vehicle(entry, vehicle, t, s)
         self._mark(entry, state, t, s)
+
+    @staticmethod
+    def _record_vehicle(entry: _Entry, vehicle: str, t: float, s: int) -> None:
+        entry.vehicles[vehicle] = entry.vehicles.get(vehicle, 0) + 1
+        entry.used_at[vehicle] = max(entry.used_at.get(vehicle, ()), (t, s))
 
     def _record_single(self, ev: CombatEvent, t: float, s: int) -> bool:
         assert ev.subject is not None
-        e = self._entries.get(normalize_key(ev.subject))
+        e = self._entries.get(player_key(ev.subject))
         if e is None:
             return False                               # 单人句不扩名单
+        e.last_time = max(e.last_time, t)
         if ev.subject_vehicle:
-            e.vehicles[ev.subject_vehicle] = e.vehicles.get(ev.subject_vehicle, 0) + 1
-            e.used_at[ev.subject_vehicle] = (t, s)
-        # 先拔头筹/最后一击/嘉奖 = 此刻还活着; 已坠毁=阵亡; 已掉线=离场
-        self._mark(e, {"left": "left", "quit": "left", "crashed": "dead"}.get(ev.kind, "alive"), t, s)
+            self._record_vehicle(e, ev.subject_vehicle, t, s)
+        state = {"left": "left", "quit": "left", "crashed": "dead"}.get(ev.kind)
+        if state:
+            self._mark(e, state, t, s)
         return True
 
     @staticmethod
@@ -421,31 +429,43 @@ class Roster:
             setattr(entry, attr, (t, s))
 
     def _preferred_display(self, display: str) -> str:
-        """本人昵称用输入时的大小写，保留文案中的战队前缀；匹配键不变。"""
+        """本人昵称用输入时的大小写，保留文案中的战队前缀。"""
         clan, name = split_clan(display)
-        _configured_clan, preferred = split_clan(self.my_nick)
+        configured_clan, preferred = split_clan(self.my_nick)
         if preferred and normalize_key(name) == normalize_key(preferred):
-            return clan + preferred
+            return (clan or configured_clan) + preferred
         return display.strip()
 
     def _touch(self, key: str, display: str, t: float) -> _Entry:
         e = self._entries.get(key)
         if e is None:
             e = self._entries[key] = _Entry(display=self._preferred_display(display))
+            self._camps = None
+        elif split_clan(display)[0] and not split_clan(e.display)[0]:
+            e.display = self._preferred_display(display)
         e.seen += 1
         e.last_time = max(e.last_time, t or 0.0)
         return e
 
     # ---------------------------------------------------------- 阵营解算
+    def confirm_teammate(self, name: str) -> bool:
+        """记住队伍频道身份。等此人出现在战斗文案后才显示名单行。"""
+        key = player_key(name)
+        if not key or key in self._teammates:
+            return False
+        self._teammates.add(key)
+        self._camps = None
+        return key in self._entries
+
     def pin_camp(self, name: str, camp: int) -> bool:
         """外部证据(击杀文案 ↔ 地图图标消失关联)钉一个阵营: camp +1=我方 / -1=敌方。
 
-        铁律: 优先级**低于**从"我"推出的图染色(_resolve 里图先 BFS), pin 不得翻转图;
+        优先级低于本人和队伍频道及其交战关系。
         同人正反冲突保留先到; 我本人永不被钉; 只钉名单里已有的人。返回是否采纳。
         """
         if not name or self.is_self_name(name):
             return False
-        key = normalize_key(name)
+        key = player_key(name)
         if key not in self._entries or key in self._pins:
             return False
         self._pins[key] = 1 if camp > 0 else -1
@@ -455,33 +475,48 @@ class Roster:
     def _resolve(self) -> dict[str, int]:
         if self._camps is not None:
             return self._camps
-        camps: dict[str, int] = {}
-        me = normalize_key(self.my_nick)
-        adj: dict[str, list[str]] = {}
-        for a, b, _kind in self._edges:
-            adj.setdefault(a, []).append(b)
-            adj.setdefault(b, []).append(a)
+        me = player_key(self.my_nick)
+        adjacent: dict[str, dict[str, bool]] = {key: {} for key in self._entries}
+        for a, b, kind in self._edges:
+            lethal = kind == "kill" or adjacent[a].get(b, False)
+            adjacent[a][b] = adjacent[b][a] = lethal
+        camps = {key: 1 for key in self._entries if key == me or key in self._teammates}
+        frontier = camps.copy()
+        ambiguous: set[str] = set()
+        while frontier:
+            damage: dict[str, set[int]] = {}
+            kills: dict[str, set[int]] = {}
+            for key, camp in frontier.items():
+                for other, lethal in adjacent[key].items():
+                    if other not in camps and other not in ambiguous:
+                        (kills if lethal else damage).setdefault(other, set()).add(-camp)
+            damage.update(kills)                       # 同一步距离下优先采信直接击杀
+            ambiguous.update(key for key, sides in damage.items() if len(sides) > 1)
+            frontier = {key: sides.pop() for key, sides in damage.items() if len(sides) == 1}
+            camps.update(frontier)
+        self._confirmed_camps = camps.copy()
 
-        def bfs(queue: list[str]) -> None:
-            while queue:
-                cur = queue.pop(0)
-                for nxt in adj.get(cur, []):
-                    if nxt not in camps:
-                        camps[nxt] = -camps[cur]        # 交战两端异营; 冲突保留先到解, 不翻转
-                        queue.append(nxt)
-
-        # 第一优先: 所有被判为"我"的种子
-        seeds = [k for k in self._entries if k == me or is_self(self._entries[k].display, self.my_nick)]
-        for s in seeds:
-            camps[s] = 1
-        bfs(list(seeds))
-        # 第二优先: 外部 pin(地图图标关联) —— 只染图还没覆盖到的连通分量
-        pinq: list[str] = []
-        for k, c in self._pins.items():
-            if k not in camps:
-                camps[k] = c
-                pinq.append(k)
-        bfs(pinq)
+        # 地图补证只用于还未确认的连通分量。同一分量的补证必须给出一致的阵营。
+        examined = set(camps) | ambiguous
+        for key, camp in self._pins.items():
+            if key in examined:
+                continue
+            relative = {key: camp}
+            queue = [key]
+            consistent = True
+            for current in queue:
+                for other in adjacent[current]:
+                    if other in examined:
+                        continue
+                    expected = -relative[current]
+                    if other in relative:
+                        consistent &= relative[other] == expected
+                    else:
+                        relative[other] = expected
+                        queue.append(other)
+            examined.update(relative)
+            if consistent and all(self._pins.get(name, side) == side for name, side in relative.items()):
+                camps.update(relative)
         self._camps = camps
         return camps
 
@@ -509,8 +544,8 @@ class Roster:
             return "enemy_action"
         return "unknown"
 
-    def _side_for(self, key: str, display: str, camps: dict[str, int]) -> str:
-        if self.my_nick and is_self(display, self.my_nick):
+    def _side_for(self, key: str, camps: dict[str, int]) -> str:
+        if key == player_key(self.my_nick) and key:
             return "me"
         camp = camps.get(key)
         if camp == 1:
@@ -519,41 +554,38 @@ class Roster:
             return "enemy"
         return "unknown"
 
-    def side_of(self, name: str) -> str:
+    def side_of(self, name: str, *, confirmed_only: bool = False) -> str:
         camps = self._resolve()
-        key = normalize_key(name)
-        entry = self._entries.get(key)
-        if entry is None:
-            return "me" if (self.my_nick and is_self(name, self.my_nick)) else "unknown"
-        return self._side_for(key, entry.display, camps)
+        return self._side_for(player_key(name), self._confirmed_camps if confirmed_only else camps)
 
     # ---------------------------------------------------------- 存活状态
     def status_of(self, name: str) -> str:
         """alive / killed / left / unknown —— 取三类证据里时间序最新的那条, 没证据就 unknown。"""
-        e = self._entries.get(normalize_key(name))
+        e = self._entries.get(player_key(name))
         if e is None:
             return "unknown"
         return self._status_for(e)
 
     @staticmethod
     def _status_for(e: _Entry) -> str:
-        # 同时刻(如 "A 击落了 B" 里 A 的 alive 与 B 的 dead 同一秒同一序)不跨人比较, 无歧义;
-        # 同人多类证据取最新; 完全并列时按 left > killed > alive 保守排序。
-        cand = [(e.left_at, "left"), (e.dead_at, "killed"), (e.alive_at, "alive")]
-        best_val, best_state = (), "unknown"
-        for val, state in cand:
+        best = (), "unknown"
+        for priority, (state, val) in enumerate(
+            (("alive", e.alive_at), ("killed", e.dead_at), ("left", e.left_at))
+        ):
             if not val:
                 continue
-            if val > best_val or (val == best_val and state != "alive"):
-                best_val, best_state = val, state
-        return best_state
+            t, seq = val
+            order = (t, priority, seq) if t > 0 else (t, seq, priority)
+            if order > best[0]:
+                best = order, state
+        return best[1]
 
     def by_status(self, side: str) -> dict[str, dict[str, dict[str, int]]]:
         """某阵营下按存活状态分组(只返回非空组), 供面板细分未定阵营。"""
         camps = self._resolve()
         out: dict[str, dict[str, dict[str, int]]] = {}
         for key, e in self._entries.items():
-            if self._side_for(key, e.display, camps) != side:
+            if self._side_for(key, camps) != side:
                 continue
             out.setdefault(self._status_for(e), {})[e.display] = dict(e.vehicles)
         return {s: out[s] for s in STATUS_ORDER if s in out}
@@ -563,20 +595,14 @@ class Roster:
 
     def self_display_name(self) -> str:
         """显示本人时优先采用文案里带战队前缀的名字。"""
-        entries = [e for e in self._entries.values() if self.is_self_name(e.display)]
-        if not entries:
-            return self.my_nick
-        return max(entries, key=lambda e: (bool(split_clan(e.display)[0]), e.last_time,
-                                           e.seen, e.display)).display
+        entry = self._entries.get(player_key(self.my_nick))
+        return entry.display if entry else self.my_nick
 
     def display_names(self) -> list[str]:
-        """仅合并显示上的本人别名，原始事件和统计档案保留。"""
-        preferred = self.self_display_name()
-        return [e.display for e in self._entries.values()
-                if not self.is_self_name(e.display) or e.display == preferred]
+        return self.names()
 
     def vehicles(self, name: str) -> dict[str, int]:
-        e = self._entries.get(normalize_key(name))
+        e = self._entries.get(player_key(name))
         return dict(e.vehicles) if e else {}
 
     def set_self_vehicle(self, vehicle: str | None) -> bool:
@@ -587,7 +613,7 @@ class Roster:
         v = (vehicle or "").strip()
         if not v or not self.my_nick:
             return False
-        e = self._entries.get(normalize_key(self.my_nick))
+        e = self._entries.get(player_key(self.my_nick))
         if e is None:
             return False
         if self._self_vehicle == v and e.used_at.get(v):
@@ -600,16 +626,16 @@ class Roster:
     # ---------------------------------------------------------- 击杀统计(K-2)
     def kills_by_vehicle(self, name: str) -> dict[str, int]:
         """该玩家作为「击落/击毁/击沉」主语的击杀数, 按其当时使用的载具分桶。"""
-        e = self._entries.get(normalize_key(name))
+        e = self._entries.get(player_key(name))
         return dict(e.kills) if e else {}
 
     def kill_count(self, name: str) -> int:
-        e = self._entries.get(normalize_key(name))
+        e = self._entries.get(player_key(name))
         return sum(e.kills.values()) if e else 0
 
     def used_vehicles(self, name: str) -> list[str]:
         """本局用过的载具, 按最近使用排在前面。"""
-        e = self._entries.get(normalize_key(name))
+        e = self._entries.get(player_key(name))
         if not e:
             return []
         return [v for v, _ in sorted(e.used_at.items(), key=lambda kv: kv[1], reverse=True)]
@@ -619,7 +645,7 @@ class Roster:
         return used[0] if used else None
 
     def stats(self, name: str) -> dict[str, Any]:
-        e = self._entries.get(normalize_key(name))
+        e = self._entries.get(player_key(name))
         if not e:
             return {"vehicles": {}, "killed_by_me": 0, "killed_me": 0, "seen": 0,
                     "last_time": 0.0, "status": "unknown", "status_time": 0.0,
@@ -635,7 +661,7 @@ class Roster:
         camps = self._resolve()
         out: dict[str, dict[str, int]] = {}
         for key, e in self._entries.items():
-            if self._side_for(key, e.display, camps) == side:
+            if self._side_for(key, camps) == side:
                 out[e.display] = dict(e.vehicles)
         return out
 

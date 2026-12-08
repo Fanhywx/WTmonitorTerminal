@@ -2,7 +2,9 @@
 from dataclasses import dataclass, field
 from math import hypot, isfinite
 
+from .live_maps import task_crop_bounds
 from .mapobj import parse_map_objects
+from .spawn_detection import MODES, layout_areas
 
 
 TASK_MODES = {"realistic": "历史", "arcade": "街机", "hardcore": "全真"}
@@ -35,6 +37,9 @@ class TaskLayout:
     spawns: set[tuple[str, float, float]]
     ids: set[str]
     modes: set[str] = field(default_factory=set, compare=False)
+    spawn_areas: tuple = field(default=(), compare=False)
+    spawn_by_mode: dict[str, tuple] = field(default_factory=dict, compare=False)
+    spawn_bounds: tuple | None = field(default=None, compare=False)
 
 
 def _points(objects):
@@ -63,7 +68,7 @@ def _contains(points, expected, tolerance):
     return True
 
 
-def prepare(layouts):
+def prepare(layouts, public_image=None):
     """Equivalent difficulty variants of the same mission share one scheme scope."""
     by_index = [None] * len(layouts)
     groups = {}
@@ -73,6 +78,7 @@ def prepare(layouts):
         if not key:
             continue
         mission = (layout.get("source"), key.rsplit("/", 1)[0])
+        spawn_bounds = task_crop_bounds(layout.get("crop_bounds"))
         zones, spawns = _points(parse_map_objects(layout.get("objects", [])))
         variants = groups.setdefault(mission, [])
         task = next((task for task in variants
@@ -80,14 +86,27 @@ def prepare(layouts):
                      and _contains(zones, task.zones, .002)
                      and _contains(spawns, task.spawns, .002)), None)
         if task is None:
-            task = TaskLayout(key, layout.get("name") or key, zones, spawns, {key})
+            task = TaskLayout(key, layout.get("name") or key, zones, spawns, {key}, spawn_bounds=spawn_bounds)
             variants.append(task)
         else:
             task.ids.add(key)
+            if task.spawn_bounds != spawn_bounds:
+                task.spawn_bounds = None
             if layout.get("difficulty") == "realistic":
                 task.name = layout.get("name") or task.name
+        if public_image:
+            difficulty = layout.get("difficulty")
+            for mode in (difficulty,) if difficulty in MODES else MODES:
+                areas = layout_areas(public_image, layout, mode)
+                existing = task.spawn_by_mode.get(mode, areas)
+                task.spawn_by_mode[mode] = tuple(area for area in existing if area in areas)
         task.modes.update(layout_modes(layout))
         by_index[index] = task
+    for variants in groups.values():
+        for task in variants:
+            samples = tuple(task.spawn_by_mode.values())
+            if samples:
+                task.spawn_areas = tuple(area for area in samples[0] if all(area in s for s in samples[1:]))
     return by_index
 
 

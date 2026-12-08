@@ -1,0 +1,9 @@
+WT-Heatmaps heat renders © 2026 Flexcoral
+Source and original download: https://thunder.nanachi.party/about#renders
+Original archive: heatmaps-redist-2026-12.tar.zst
+License: Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
+https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+WTMonitorTerminal converted the PNG renders to lossless WebP at their original
+dimensions and included a map alignment and checksum manifest. The converted
+renders are distributed under the same license.

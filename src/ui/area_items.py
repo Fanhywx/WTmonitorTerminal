@@ -1,6 +1,6 @@
 """Shared drawing for tactical areas on the map and in share previews."""
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QPainterPath, QPen
+from PySide6.QtGui import QBrush, QColor, QPainterPath, QPen, QTransform
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsPathItem
 
 from ..i18n import tr
@@ -14,6 +14,11 @@ def area_path(shape, geometry, width, height):
         x, y, radius = geometry
         radius *= min(width, height)
         path.addEllipse(QPointF(x * width, y * height), radius, radius)
+    elif shape == "ellipse":
+        x, y, ux, uy, vx, vy = geometry
+        path.addEllipse(QPointF(), 1, 1)
+        return QTransform(ux * width, uy * height, vx * width, vy * height,
+                          x * width, y * height).map(path)
     elif geometry:
         x, y = geometry[0]
         path.moveTo(x * width, y * height)
@@ -25,9 +30,10 @@ def area_path(shape, geometry, width, height):
 
 
 class AreaItem(QGraphicsPathItem):
-    def __init__(self, area, width, height, *, selectable=False):
+    def __init__(self, area, width, height, *, selectable=False, clip_bounds=None):
         super().__init__()
         self.area = area
+        self._clip_bounds = clip_bounds
         self.setZValue(1)
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, selectable)
@@ -35,7 +41,8 @@ class AreaItem(QGraphicsPathItem):
         self.layout_on_map(width, height)
 
     def layout_on_map(self, width, height):
-        self._map_rect = QRectF(0, 0, width, height)
+        left, top, right, bottom = self._clip_bounds or (0, 0, 1, 1)
+        self._map_rect = QRectF(left * width, top * height, (right - left) * width, (bottom - top) * height)
         self._outline = area_path(self.area.shape, self.area.geometry, width, height)
         map_path = QPainterPath()
         map_path.addRect(self._map_rect)
@@ -45,7 +52,7 @@ class AreaItem(QGraphicsPathItem):
         self.paint_area(painter)
 
     def boundary_near(self, rect):
-        return (self._outline.controlPointRect().intersects(rect)
+        return (self._map_rect.intersects(rect) and self._outline.controlPointRect().intersects(rect)
                 and self._outline.intersects(rect) and not self._outline.contains(rect))
 
     def paint_area(self, painter, *, boundary_only=False):

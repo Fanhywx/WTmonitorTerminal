@@ -22,6 +22,8 @@ from ..i18n import map_name, matches_map, tr
 from ..agent import mapimg
 from ..agent.task_layout import layout_modes
 from ..store import markers as markers_store
+from .collapsible import CollapsibleBox
+from .heatmap_panel import HeatmapPanel
 from .task_filter import mission_name, task_mode_combo
 
 CANVAS_PX = 2048          # 网格画布尺寸(与真底图同量级, 归一化坐标才对得上)
@@ -190,7 +192,7 @@ def fill_map_items(lst: QListWidget, data_root: Path, kind: str = "ground",
         it = QListWidgetItem(tr('{0}\n{1} · {2} · {3} 方案', label, kind_txt, src, n))
         it.setSizeHint(lst.gridSize())
         it.setData(Qt.ItemDataRole.UserRole, scene)
-        tip = tr('{0}（{1}，{2}，{3} 个方案）\n双击载入规划；类型可在「地图库…」里校正',
+        tip = tr('{0}（{1}，{2}，{3} 个方案）\n双击打开地图',
                  label, kind_txt, src, n)
         if rej:
             tip += tr('\n⚠ 这张图的底图被拒过（尺寸 {0}），所以只有网格画布', rej)
@@ -301,6 +303,7 @@ class MapLibrarySidebar(QWidget):
 
     def refresh(self):
         self.editor.refresh()
+        self.editor.heatmap_panel.refresh()
 
 
 class MapLibraryDialog(QDialog, _KindFilterMixin):
@@ -349,16 +352,24 @@ class MapLibraryDialog(QDialog, _KindFilterMixin):
         v.addWidget(self.layout_combo)
 
         row2 = QHBoxLayout()
-        self.load_button = QPushButton(tr("载入规划"))
-        self.load_button.setProperty("primary", True)
-        self.load_button.clicked.connect(self._load)
+        if embedded:
+            self.heatmap_box = CollapsibleBox(tr("热力图叠加"), collapsed=True)
+            self.heatmap_panel = HeatmapPanel(win, library=True, preview=self._preview_heatmap)
+            self.heatmap_box.set_body(self.heatmap_panel)
+            self.list.itemClicked.connect(self._preview_clicked)
+            v.addWidget(self.heatmap_box)
+        else:
+            self.load_button = QPushButton(tr("打开地图"))
+            self.load_button.setProperty("primary", True)
+            self.load_button.clicked.connect(self._load)
+            row2.addWidget(self.load_button, 1)
         self.rename_button = QPushButton(tr("重命名…"))
         self.rename_button.clicked.connect(self._rename)
-        row2.addWidget(self.load_button, 1)
         row2.addWidget(self.rename_button, 1)
         v.addLayout(row2)
         manage = QPushButton(tr("地图库管理"))
         menu = QMenu(manage)
+        self.open_action = menu.addAction(tr("打开地图"), self._load) if embedded else None
         self.classify_menu = menu.addMenu(tr("修改分类"))
         self.kind_actions = {}
         for key, label in FILTERS:
@@ -415,7 +426,8 @@ class MapLibraryDialog(QDialog, _KindFilterMixin):
         self._layout_scene = scene
         self._layouts = mapimg.read_meta(self.win.data_root, scene).get("public_layouts", []) if scene else []
         self._populate_layouts(previous_id)
-        for control in (self.load_button, self.rename_button, self.classify_menu):
+        opener = self.open_action if self.embedded else self.load_button
+        for control in (opener, self.rename_button, self.classify_menu):
             control.setEnabled(scene is not None)
         self.delete_action.setEnabled(scene is not None)
         kinds = set(mapimg.map_kinds(self.win.data_root, scene)) if scene else set()
@@ -452,9 +464,9 @@ class MapLibraryDialog(QDialog, _KindFilterMixin):
     def _filter_layouts(self, _index: int) -> None:
         previous_id = self.layout_combo.currentData()
         self._populate_layouts(previous_id)
-        if (self.embedded and self._current() and self._current() == self.win._scene
-                and self.win._map_locked and self.layout_combo.currentData() != previous_id):
-            self.win.show_public_layout(self._selected_layout_index())
+        if self.embedded and self._current() and self._current() == self.win._scene and self.win._map_locked:
+            self.win.show_public_layout(self._selected_layout_index(), difficulty=self.task_mode.currentData(),
+                                        spawn_only=self.layout_combo.currentData() == previous_id)
 
     def _selected_layout_index(self) -> int:
         index = self.layout_combo.currentData(_LAYOUT_INDEX)
@@ -491,12 +503,21 @@ class MapLibraryDialog(QDialog, _KindFilterMixin):
         return None if s is None else str(s)
 
     # ------------------------------------------------------------------ 动作
+    def _preview_clicked(self, _item):
+        if self.win.ui_prefs.heatmap_library:
+            self._preview_heatmap()
+
+    def _preview_heatmap(self):
+        scene = self._current()
+        if scene and scene != self.win._scene:
+            self._load()
+
     def _select_layout(self, _index: int) -> None:
         if not self.embedded:
             return
         scene = self._current()
         if scene and scene == self.win._scene and self.win._map_locked:
-            self.win.show_public_layout(self._selected_layout_index())
+            self.win.show_public_layout(self._selected_layout_index(), difficulty=self.task_mode.currentData())
         else:
             self._load()
 

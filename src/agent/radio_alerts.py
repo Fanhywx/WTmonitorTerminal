@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import math
 import re
 
-from .live_maps import map_geometry
+from .live_maps import fixed_map_frame, map_geometry
 
 
 @dataclass(frozen=True)
@@ -28,8 +28,10 @@ class RadioAlerts:
         self.alerts[:] = [alert for alert in self.alerts if alert.expires > now]
         return self.alerts
 
-    def receive(self, messages, info, now):
+    def receive(self, messages, info, now, *, public_level=None):
         self.active(now)
+        geometry = map_geometry(info)
+        frame = fixed_map_frame(info, public_level) if public_level else None
         for message in messages:
             if message.id in self._seen:
                 continue
@@ -51,15 +53,26 @@ class RadioAlerts:
                              r"внимание\s+на\s+(?:карту|указанный\s+квадрат|обозначенный\s+сектор)", text):
                 continue
             cell = re.search(r"[\[(（]\s*([a-z])\s*(\d{1,2})\s*[\])）]", text)
-            if cell is None or map_geometry(info) is None:
+            if cell is None or geometry is None:
                 continue
             column, row = int(cell[2]) - 1, ord(cell[1]) - ord('a')
             width, height = info.grid_steps
             if not (all(math.isfinite(v) for v in info.grid_zero)
                     and all(math.isfinite(v) and v > 0 for v in (width, height, *info.grid_size))):
                 continue
-            if not (0 <= column < math.ceil(info.grid_size[0] / width)
-                    and 0 <= row < math.ceil(info.grid_size[1] / height)):
+            first_column = frame.first_column if frame is not None else 0
+            first_row = frame.first_row if frame is not None else 0
+            last_column = math.ceil(info.grid_size[0] / width)
+            last_row = math.ceil(info.grid_size[1] / height)
+            if first_column:
+                right = geometry[0] + frame.bounds[2] * geometry[2]
+                last_column = math.ceil((right - info.grid_zero[0]) / width)
+            if first_row:
+                bottom = geometry[1] - frame.bounds[3] * geometry[3]
+                last_row = math.ceil((info.grid_zero[1] - bottom) / height)
+            column += first_column
+            row += first_row
+            if not (first_column <= column < last_column and first_row <= row < last_row):
                 continue
             x = info.grid_zero[0] + column * width
             y = info.grid_zero[1] - row * height

@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 
 from . import mapimg
+from .spawn_detection import public_layout_key
 
 SCENE = "日耀之城"
 SUN_CITY_UPDATE = Path("map-updates/sun-city-2.61")
@@ -16,14 +17,6 @@ OLD_SUN_CITY_SHA256 = {
     "9c730a8715deaa513bfa188078dc3354eacf470b84252e1bbbbdeae791aa377e",
 }
 log = logging.getLogger(__name__)
-
-
-def public_layout_key(layout: dict) -> str:
-    objects = [{key: obj[key] for key in ("x", "y", "type", "color", "icon", "zone_label")
-                if key in obj} for obj in layout["objects"]]
-    encoded = json.dumps([layout.get("id"), layout.get("source"), objects],
-                         sort_keys=True, separators=(",", ":")).encode("ascii")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 @mapimg.synchronized

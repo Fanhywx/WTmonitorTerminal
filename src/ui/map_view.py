@@ -39,12 +39,9 @@ from ..store import scheme_edit
 from ..store.models import Marker, PathLink, Scheme, MARKER_TYPES, MARKER_TYPE_CHOICES, HIDDEN_TYPES
 from ..store.areas import AREA_SHAPES, AREA_TYPES, MAX_AREAS, Area
 from ..agent.mapobj import MapObj, TEAM_COLORS
-from ..agent.live_maps import map_geometry, map_grid_bounds
+from ..agent.live_maps import fixed_map_frame, map_geometry, task_crop_bounds
 from ..agent.threatwatch import RADIUS_MAX, RADIUS_MIN   # 判定与绘制共用同一个半径下限
-from ..agent.fitting import (
-    ACTIVITY_FILL_RANGE, DEFAULT_ACTIVITY_FILL, DEFAULT_FOLLOW_ZOOM, FOLLOW_ZOOM_RANGE,
-    activity_bbox, fit_square,
-)
+from ..agent.fitting import DEFAULT_FOLLOW_ZOOM, FOLLOW_ZOOM_RANGE
 from ..agent import shapes
 from ..agent.teammate_tracks import (
     Observation, Position, TeammateDeathMatcher, TeammateIconLossTracker, match_teammates,
@@ -237,50 +234,180 @@ def _map_label_font() -> QFont:
 
 
 class FixedMapGrid(QGraphicsRectItem):
-    """World-aligned grid with partial edge cells and a metric scale bar."""
+    """World-aligned grid with partial edge cells and a metric scale bar.
 
-    def configure(self, area, info, image_width, image_height):
+    Fixed crop keeps the unshifted calibrated frame as the lattice origin and
+    clips drawing to the active crop rectangle; edge panning moves the crop,
+    never the grid. Follow mode keeps the same frame and origin but clips to the
+    current viewport intersection instead.
+    """
+
+    def __init__(self, view=None):
+        super().__init__()
+        self._view = view
+        self.follow = False
+        self.step = (0.0, 0.0)
+        self.origin = QPointF()
+        self.metres = 0.0
+        self.playable = None
+        self._panned_crop = None
+
+    def set_crop_view(self, area):
+        """Track the active panned crop; the calibrated frame stays untouched."""
+        if area is not None:
+            area = QRectF(area)
+            if not area.isValid() or area.isEmpty() or area == self.rect():
+                area = None
+        current = getattr(self, "_panned_crop", None)
+        if area == current:
+            return
+        self.prepareGeometryChange()
+        self._panned_crop = QRectF(area) if area is not None else None
+        self.update()
+
+    def boundingRect(self):
+        rect = super().boundingRect()
+        panned = getattr(self, "_panned_crop", None)
+        return rect.united(panned) if panned is not None else rect
+
+    def configure(self, area, frame, info, image_width, image_height, *, follow=False):
         self.setRect(area)
         x, y, width, height = map_geometry(info)
-        self.origin = QPointF((info.grid_zero[0] - x) / width * image_width,
-                              (y - info.grid_zero[1]) / height * image_height)
         self.step = (info.grid_steps[0] / width * image_width,
                      info.grid_steps[1] / height * image_height)
+        self.origin = QPointF((info.grid_zero[0] - x) / width * image_width + frame.first_column * self.step[0],
+                              (y - info.grid_zero[1]) / height * image_height + frame.first_row * self.step[1])
         self.metres = info.grid_steps[0]
+        self.playable = None
+        if frame.playable is not None:
+            left, top, right, bottom = frame.playable
+            self.playable = QRectF(left * image_width, top * image_height,
+                                   (right - left) * image_width, (bottom - top) * image_height)
+        self.follow = bool(follow)
 
-    def cells(self, axis):
+    def visible_rect(self):
+        """Visible part of the calibrated frame; the frame itself stays fixed.
+
+        Fixed crop keeps drawing the world grid inside the unshifted calibrated
+        frame, intersected with the active crop when edge panning reveals more
+        terrain. Follow clips to the current viewport intersection instead.
+        """
         area = self.rect()
+        view = self._view
+        if view is None:
+            return area
+        try:
+            if getattr(view, "fixed_crop", False):
+                active = view.sceneRect()
+                if active.isValid() and not active.isEmpty():
+                    return area.intersected(active)
+                return area
+            if not self.follow:
+                return area
+            visible = view.mapToScene(view.viewport().rect()).boundingRect()
+        except (AttributeError, RuntimeError):
+            return area
+        return visible.intersected(area)
+
+    def cells(self, axis, area=None):
+        area = self.rect() if area is None else area
         start, end = (area.left(), area.right()) if axis == 0 else (area.top(), area.bottom())
         origin = self.origin.x() if axis == 0 else self.origin.y()
         step = self.step[axis]
         return [(index, origin + index * step, origin + (index + .5) * step)
                 for index in range(math.floor((start - origin) / step), math.ceil((end - origin) / step))]
 
+    def scale_bar_span(self, area=None):
+        area = self.rect() if area is None else area
+        column, _ = self.step
+        origin = self.origin.x()
+        last_line = origin + math.floor((area.right() - origin) / column + 1e-9) * column
+        if last_line - column >= area.left() - column * 1e-9:
+            return last_line - column, last_line
+        width = min(column, area.width() * .4)
+        right = area.right() - min(.12 * column, .1 * area.width())
+        return right - width, right
+
+    def paint_red_zone(self, painter, red_area, allowed):
+        # Stripes stay phase-locked to the full calibrated frame, so panning
+        # extends them smoothly instead of shifting or re-tinting old pixels.
+        frame = self.rect()
+        red_zone = QPainterPath()
+        red_zone.addRect(red_area)
+        excluded = red_area.intersected(allowed)
+        if not excluded.isEmpty():
+            red_zone.addRect(excluded)
+        red_zone.setFillRule(Qt.FillRule.OddEvenFill)
+        painter.save()
+        painter.setClipPath(red_zone, Qt.ClipOperation.IntersectClip)
+        painter.fillRect(red_area, QColor(154, 56, 34, 26))
+        _, row = self.step
+        painter.setPen(QPen(QColor(186, 88, 38, 91), row * .047))
+        pitch = row * .145
+        phase = frame.left() - frame.bottom()
+        draw_area = frame.united(red_area)
+        first = math.floor((draw_area.left() - draw_area.bottom() - phase) / pitch)
+        last = math.ceil((draw_area.right() - draw_area.top() - phase) / pitch)
+        for i in range(first, last + 1):
+            offset = phase + i * pitch
+            painter.drawLine(QPointF(draw_area.top() + offset, draw_area.top()),
+                             QPointF(draw_area.bottom() + offset, draw_area.bottom()))
+        painter.restore()
+
     def paint(self, painter, option, widget=None):
         area = self.rect()
         column, row = self.step
+        if column <= 0 or row <= 0:
+            return
+        clip = self.visible_rect()
+        red_area = self._panned_crop if self._panned_crop is not None else clip
+        allowed = self.playable if self.playable is not None else area
+        if (self.playable is not None or self._panned_crop is not None) and not red_area.isEmpty():
+            self.paint_red_zone(painter, red_area, allowed)
+        if clip.isEmpty():
+            return
+        zoom = max(float(getattr(self._view, "_zoom", 1.0) or 1.0), 1e-6) if self.follow else 1.0
         painter.save()
-        painter.setClipRect(area, Qt.ClipOperation.IntersectClip)
+        painter.setClipRect(clip, Qt.ClipOperation.IntersectClip)
         pen = QPen(QColor(11, 16, 23, 142), 1)
         pen.setCosmetic(True)
         painter.setPen(pen)
         painter.drawRect(area)
-        for _, x, _ in self.cells(0):
-            painter.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
-        for _, y, _ in self.cells(1):
-            painter.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
+        for _, x, _ in self.cells(0, clip):
+            painter.drawLine(QPointF(x, clip.top()), QPointF(x, clip.bottom()))
+        for _, y, _ in self.cells(1, clip):
+            painter.drawLine(QPointF(clip.left(), y), QPointF(clip.right(), y))
 
         font = QFont(_map_label_font())
-        font.setPixelSize(max(1, round(min(column, row) * 0.20)))
+        if self.follow:
+            # Follow zoom spans 1..10; keep labels readable in screen pixels
+            # instead of scaling them with the cell's scene size.
+            font_px = max(10.0, min(16.0, min(column, row) * zoom * .20))
+            font.setPixelSize(max(1, round(font_px / zoom)))
+            top_pad = left_pad = (font_px * .55 + 3.0) / zoom
+            bottom_pad = (font_px * 1.5 + 4.0) / zoom
+            label_gap = (font_px * .55 + 3.0) / zoom
+            rule_width = 2.0 / zoom
+        else:
+            font.setPixelSize(max(1, round(min(column, row) * 0.20)))
+            top_pad, left_pad = .13 * row, .10 * column
+            bottom_pad, label_gap, rule_width = .06 * row, .05 * row, max(1, row * .025)
         labels = QPainterPath()
         for axis in (0, 1):
-            for index, _, center in self.cells(axis):
+            for index, cell_start, center in self.cells(axis, clip):
                 if index < 0:
                     continue
+                if self.follow:
+                    start, end = (clip.left(), clip.right()) if axis == 0 else (clip.top(), clip.bottom())
+                    visible_start = max(cell_start, start)
+                    visible_end = min(cell_start + self.step[axis], end)
+                    if (visible_end - visible_start) * zoom < font_px * 1.25:
+                        continue
+                    center = (visible_start + visible_end) / 2
                 if axis == 0:
-                    label, x, y = str(index + 1), center, area.top() + .13 * row
+                    label, x, y = str(index + 1), center, clip.top() + top_pad
                 else:
-                    label, x, y = chr(ord('a') + index), area.left() + .10 * column, center
+                    label, x, y = chr(ord('a') + index), clip.left() + left_pad, center
                 glyph = QPainterPath()
                 glyph.addText(QPointF(), font, label)
                 center = QPointF(x, y) - glyph.boundingRect().center()
@@ -289,18 +416,18 @@ class FixedMapGrid(QGraphicsRectItem):
         outline.setCosmetic(True)
         painter.strokePath(labels, outline)
         painter.fillPath(labels, QColor(15, 20, 26))
-        # A bar of one cell shows the same world distance as the grid spacing.
-        bar_width = min(column, area.width() * .4)
-        distance = self.metres * bar_width / column
-        right, bottom = area.right() - .12 * column, area.bottom() - .06 * row
+        # A complete cell anchors both ends of the scale bar to the lattice.
+        left, right = self.scale_bar_span(clip)
+        distance = self.metres * (right - left) / column
+        bottom = clip.bottom() - bottom_pad
         label = QPainterPath()
         label.addText(QPointF(), font, f"{distance:g} m")
-        label.translate(right - bar_width / 2 - label.boundingRect().center().x(),
-                        bottom - .05 * row - label.boundingRect().bottom())
+        label.translate((left + right) / 2 - label.boundingRect().center().x(),
+                        bottom - label_gap - label.boundingRect().bottom())
         painter.strokePath(label, outline)
         painter.fillPath(label, QColor(15, 20, 26))
-        painter.setPen(QPen(QColor(15, 20, 26), max(1, row * .025)))
-        painter.drawLine(QPointF(right - bar_width, bottom), QPointF(right, bottom))
+        painter.setPen(QPen(QColor(15, 20, 26), rule_width))
+        painter.drawLine(QPointF(left, bottom), QPointF(right, bottom))
         painter.restore()
 
 
@@ -342,9 +469,11 @@ class MapView(QGraphicsView):
         self._radio_timer.timeout.connect(self._update_radio_overlay)
         self._radio_timer.start()
         self.fixed_crop = False
-        self._map_grid = None
+        self._fixed_crop_applied = False
+        self._fixed_frame = None
+        self._public_level = None
         self._laying_out_crop = False
-        self._fixed_grid = FixedMapGrid()
+        self._fixed_grid = FixedMapGrid(self)
         self._fixed_grid.setZValue(1)
         self._fixed_grid.setAcceptedMouseButtons(Qt.NoButton)
         self._fixed_grid.hide()
@@ -366,6 +495,9 @@ class MapView(QGraphicsView):
         self._selection_timer.setInterval(450)
         self._selection_timer.timeout.connect(self._blink_selected_markers)
         self._area_items: dict[str, AreaItem] = {}
+        self._spawn_area_items: list[AreaItem] = []
+        self._spawn_areas = ()
+        self._spawn_bounds = None
         self._area_boundaries = AreaBoundaryOverlay()
         self._area_boundaries.setZValue(PLAYER_LAYER + 1.0)
         self._scene.addItem(self._area_boundaries)
@@ -433,14 +565,11 @@ class MapView(QGraphicsView):
         self.customContextMenuRequested.connect(self._ctx)
 
         self._zoom = 1.0
-        self._last_objs: list[MapObj] = []      # 最近一帧地图对象, 供"可活动区域"算包围盒
+        self._last_objs: list[MapObj] = []      # 最近一帧地图对象, 重绘/缩放时复用
         self._public_layout = False
-        self._fit_locked = False                # 用户手动调过视角后, 自动 fit 不再抢
+        self._fit_locked = False                # 用户手动调过视角后, 自动整图 fit 不再抢
         self._aircraft_active = False           # 由已确认的本人载具类型更新
         self.air_map_active = False             # 当前显示的底图类型独立于本人载具
-        self._fit_box: tuple[float, float, float] | None = None   # 已算好的 (中心x,中心y,可视边长)
-        self.activity_fill = DEFAULT_ACTIVITY_FILL
-        self.activity_edge_pan = True
         self.follow_zoom = DEFAULT_FOLLOW_ZOOM
         self._strip_h = 0                       # 地图下方留给叠加仪表的余量高度(px)
         self._unit_prev: list[tuple[float, float, str, str]] = []   # 上一帧单位位置(算路径切线用)
@@ -484,7 +613,8 @@ class MapView(QGraphicsView):
             label.hide()
             return
         minutes, seconds = divmod(seconds, 60)
-        text = tr("预计结束 {0:02d}:{1:02d}", minutes, seconds)
+        text = (tr("预计结束 {0:02d}:{1:02d}", minutes, seconds)
+                if minutes or seconds else tr("预计即将结束"))
         if text == label.text() and not label.isHidden():
             return
         label.setText(text)
@@ -595,6 +725,11 @@ class MapView(QGraphicsView):
     def scrollContentsBy(self, dx, dy):
         super().scrollContentsBy(dx, dy)
         self._pin_overlay()               # 每次滚动都钉回来(跟随玩家时是 5Hz)
+        # Follow labels are anchored to the visible edge, so a raster scroll
+        # would leave stale glyphs in the blitted area. Repaint instead.
+        grid = getattr(self, "_fixed_grid", None)
+        if grid is not None and grid.follow and grid.isVisible():
+            self.viewport().update()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -602,7 +737,7 @@ class MapView(QGraphicsView):
         if self._laying_out_crop:
             return
         if self.fixed_crop and self._base is not None:
-            if not self._layout_fixed_crop():
+            if not self._layout_fixed_crop(preserve_location=True):
                 self.fit_whole_map()
             return
         if self._area_editor:
@@ -610,24 +745,24 @@ class MapView(QGraphicsView):
         # 窗口尺寸变了 => 正方形裁剪与缩放要按新尺寸重算(否则 fit 是按旧边长算的, 视口不再方正)
         if self.settings.follow_player:
             self.refresh_display()
-        elif self._fit_box is not None and self.activity_fit_enabled():
-            self._apply_fit()
         elif self._base is not None and not self._fit_locked:
             self.fit_whole_map()
         elif self._base is not None:
             self.set_guard_radius(self._ratio_to_radius(self._guard_ratio))
 
-    # ---- 可活动区域自适应 (K-3) ----
+    # ---- 视角锁定 ----
     def user_adjusted_view(self) -> None:
-        """用户手动缩放/拖动过 => 自动 fit 让位, 不再抢视角。"""
+        """用户手动缩放/拖动过 => 自动整图不再抢视角。"""
         self._fit_locked = True
         self.settings.follow_player = False
+        if self._fixed_grid.isVisible() and not self.fixed_crop:
+            self._fixed_grid.hide()
+            self.viewport().update()
         self.display_settings_changed.emit()
 
     def reset_fit_lock(self) -> None:
-        """清除上一张地图的活动范围，保留已选的跟随玩家模式。"""
+        """清除上一张地图的视角锁定，保留已选的跟随玩家模式。"""
         self._fit_locked = self.settings.follow_player
-        self._fit_box = None                     # 新任务不能复用上一局/另一张图的范围
         self.display_settings_changed.emit()
 
     def set_follow_player(self, on: bool) -> None:
@@ -636,17 +771,12 @@ class MapView(QGraphicsView):
         self.settings.follow_player = bool(on)
         if on:
             self._fit_locked = True
+            self._layout_follow_grid()
             self.refresh_display()
+        elif self._fixed_grid.isVisible() and not self.fixed_crop:
+            self._fixed_grid.hide()
+            self.viewport().update()
         self.display_settings_changed.emit()
-
-    def set_activity_fill(self, ratio: float) -> None:
-        low, high = ACTIVITY_FILL_RANGE
-        self.activity_fill = min(high, max(low, ratio))
-
-    def set_activity_edge_pan(self, enabled: bool) -> None:
-        if enabled != self.activity_edge_pan:
-            self.activity_edge_pan = enabled
-            self._apply_fit()
 
     def set_follow_zoom(self, multiplier: float) -> None:
         low, high = FOLLOW_ZOOM_RANGE
@@ -657,6 +787,8 @@ class MapView(QGraphicsView):
     def _update_follow_scale(self) -> None:
         if self._base is None:
             return
+        if not self._fixed_grid.isVisible() and self._fixed_grid_ready():
+            self._layout_follow_grid()
         scale = self.follow_zoom * self._square_viewport() / self._img_w
         if scale == self._zoom and self._strip_h == 0:
             return
@@ -669,6 +801,8 @@ class MapView(QGraphicsView):
         self._guard_radius = self._ratio_to_radius(self._guard_ratio)
         self.guard_radius_changed.emit(self._guard_radius)
         self._pin_overlay()
+        if self._fixed_grid.isVisible():
+            self.viewport().update()
 
     def show_whole_map(self) -> None:
         self.set_fixed_crop(False)
@@ -681,83 +815,143 @@ class MapView(QGraphicsView):
         self.fixed_crop = enabled
         if enabled:
             self.settings.follow_player = False
-            self._fit_box = None
             self._pan_position = None
             self.viewport().unsetCursor()
-        if not self._layout_fixed_crop() and not self.fit_activity_area():
+        if not self._layout_fixed_crop():
             self.fit_whole_map()
         self.fixed_crop_changed.emit(enabled)
         self.display_settings_changed.emit()
 
     def fixed_crop_active(self) -> bool:
-        return self._fixed_grid.isVisible()
+        """Whether the view is actually cropped, not merely showing the grid.
+
+        Follow mode shows the same grid item without changing the sceneRect or
+        the pan/zoom locks, so visibility alone cannot mean fixed crop.
+        """
+        return self._fixed_crop_applied
 
     def set_map_info(self, info) -> None:
         if info == self._radio_info:
             return
         self._radio_info = info
-        self._map_grid = map_grid_bounds(info)
+        self._fixed_frame = fixed_map_frame(info, self._public_level)
         if self.fixed_crop:
             if not self._layout_fixed_crop():
                 self.fit_whole_map()
             self.display_settings_changed.emit()
+        elif self.settings.follow_player:
+            self._layout_follow_grid()
+            self.viewport().update()
+        elif self._fixed_grid.isVisible():
+            self._fixed_grid.hide()
+            self.viewport().update()
 
     def clear_map_grid(self) -> None:
         self._radio_info = None
-        self._map_grid = None
-        if self.fixed_crop_active():
-            self._layout_fixed_crop()
+        self._fixed_frame = None
+        self._public_level = None
+        was_cropped = self._fixed_crop_applied
+        if was_cropped or self._fixed_grid.isVisible():
+            self._clear_fixed_crop_layout()
+        if was_cropped:
             self.fit_whole_map()
             self.display_settings_changed.emit()
+        elif self.settings.follow_player:
+            self.viewport().update()
 
     def set_task_crop(self, bounds) -> None:
         self._task_crop.hide()
-        if not isinstance(bounds, (list, tuple)) or len(bounds) != 4:
-            return
-        if not all(type(value) in (int, float) and math.isfinite(value) for value in bounds):
+        bounds = task_crop_bounds(bounds)
+        if bounds is None:
             return
         left, top, right, bottom = bounds
-        if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
-            return
         self._task_crop.setRect(QRectF(left * self._img_w, top * self._img_h,
                                       (right - left) * self._img_w, (bottom - top) * self._img_h))
         self._task_crop.show()
 
-    def _layout_fixed_crop(self) -> bool:
-        valid_steps = (self._radio_info is not None
-                       and all(math.isfinite(step) and step > 0 for step in self._radio_info.grid_steps))
-        if not self.fixed_crop or self._map_grid is None or self._base is None or not valid_steps:
-            if self.fixed_crop_active():
-                self._fixed_grid.hide()
-                self.setSceneRect(QRectF())
-                self._laying_out_crop = True
-                try:
-                    self.setViewportMargins(0, 0, 0, 0)
-                finally:
-                    self._laying_out_crop = False
-            return False
+    def _fixed_grid_ready(self) -> bool:
+        info = self._radio_info
+        return bool(self._base is not None and self._fixed_frame is not None and info is not None
+                    and all(math.isfinite(step) and step > 0 for step in info.grid_steps))
 
-        left, top, right, bottom = self._map_grid
+    def _clear_fixed_crop_layout(self) -> None:
+        self._fixed_crop_applied = False
+        if self._fixed_grid.isVisible():
+            self._fixed_grid.hide()
+        self._fixed_grid.set_crop_view(None)
+        self.setSceneRect(QRectF())
+        self._laying_out_crop = True
+        try:
+            self.setViewportMargins(0, 0, 0, 0)
+        finally:
+            self._laying_out_crop = False
+
+    def _layout_follow_grid(self) -> bool:
+        """Show the shared grid over the full map scene, clipped at paint time."""
+        if not (self.settings.follow_player and self._fixed_grid_ready()):
+            if self._fixed_grid.isVisible() and not self.fixed_crop:
+                self._fixed_grid.hide()
+            return False
+        if self._fixed_crop_applied:
+            self._clear_fixed_crop_layout()
+        left, top, right, bottom = self._fixed_frame.bounds
         area = QRectF(left * self._img_w, top * self._img_h,
                       (right - left) * self._img_w, (bottom - top) * self._img_h)
+        self._fixed_grid.configure(area, self._fixed_frame, self._radio_info,
+                                   self._img_w, self._img_h, follow=True)
+        self._fixed_grid.show()
+        self.viewport().update()
+        return True
+
+    def _position_fixed_crop(self, area: QRectF, scale: float) -> None:
+        """Place the crop rectangle without changing its size or zoom."""
+        self._fixed_grid.set_crop_view(area)
+        self.setSceneRect(area)
+        transform = QTransform.fromScale(scale, scale)
+        transform.translate(-area.left(), -area.top())
+        self.setTransform(transform)
+
+    def _layout_fixed_crop(self, *, preserve_location: bool = False) -> bool:
+        if not (self.fixed_crop and self._fixed_grid_ready()):
+            if self._fixed_crop_applied or self._fixed_grid.isVisible():
+                self._clear_fixed_crop_layout()
+            return False
+
+        left, top, right, bottom = self._fixed_frame.bounds
+        area = QRectF(left * self._img_w, top * self._img_h,
+                      (right - left) * self._img_w, (bottom - top) * self._img_h)
+        keep = False
+        if preserve_location and self._fixed_crop_applied:
+            calibrated = self._fixed_grid.rect()
+            keep = (abs(calibrated.left() - area.left()) < 1e-6
+                    and abs(calibrated.top() - area.top()) < 1e-6
+                    and abs(calibrated.width() - area.width()) < 1e-6
+                    and abs(calibrated.height() - area.height()) < 1e-6)
+        box = area
+        if keep:
+            current = self.sceneRect()
+            if (current.isValid() and not current.isEmpty()
+                    and abs(current.width() - area.width()) < 1e-6
+                    and abs(current.height() - area.height()) < 1e-6):
+                box = QRectF(current)             # 窗口尺寸变化不丢失边缘平移
         room = self.contentsRect()
         width, height = max(1, room.width()), max(1, room.height())
-        scale = min(width / area.width(), height / area.height())
-        pad_x = width - max(1, round(scale * area.width()))
-        pad_y = height - max(1, round(scale * area.height()))
+        scale = min(width / box.width(), height / box.height())
+        pad_x = width - max(1, round(scale * box.width()))
+        pad_y = height - max(1, round(scale * box.height()))
         self._laying_out_crop = True
         try:
             self.setViewportMargins(pad_x // 2, 0, pad_x - pad_x // 2, pad_y)
-            self.setSceneRect(area)
-            self._fixed_grid.configure(area, self._radio_info, self._img_w, self._img_h)
+            self._fixed_grid.configure(area, self._fixed_frame, self._radio_info, self._img_w, self._img_h)
             self._fixed_grid.show()
-            transform = QTransform.fromScale(scale, scale)
-            transform.translate(-area.left(), -area.top())
-            self.setTransform(transform)
+            self._fixed_crop_applied = True
+            self._position_fixed_crop(box, scale)
+            self._strip_h = 0
+            # 重绘现有对象时不得触发边缘平移: 固定裁切先精确落在标定框上,
+            # 只有之后真正到达的实时帧才移动裁切。
+            self._refresh_fitted_view()
         finally:
             self._laying_out_crop = False
-        self._strip_h = 0
-        self._refresh_fitted_view()
         return True
 
     def end_editing(self) -> None:
@@ -770,56 +964,19 @@ class MapView(QGraphicsView):
                     or self._quick_press is not None
                     or isinstance(self._scene.mouseGrabberItem(), MarkerItem))
 
-    def toggle_activity_fit(self) -> None:
-        """手动开关「自动放大地图」。
-
-        手动调整地图视角后暂停自动缩放。可通过此入口重新开启，换局时也会自动解锁。
-        """
-        if not self.activity_fit_available():
-            return
-        if self.fixed_crop:
-            self._fit_locked = False
-            self.set_fixed_crop(False)
-            return
-        if self._fit_locked:
-            self.settings.follow_player = False
-            self.reset_fit_lock()
-            self.fit_activity_area()
-            self._hint(tr("已开启自动放大地图"), 3000)
-        else:
-            self._fit_locked = True
-            self._hint(tr("已暂停自动放大地图"), 3000)
-        self.display_settings_changed.emit()
-
-    def activity_fit_enabled(self) -> bool:
-        """当前是否启用自动放大地图。"""
-        return (not self.fixed_crop and not self._fit_locked and self._area_editor is None
-                and self.activity_fit_available())
-
-    def activity_fit_available(self) -> bool:
-        return not (self._aircraft_active or self.air_map_active)
-
     def set_air_map_active(self, active: bool) -> None:
         if active == self.air_map_active:
             return
-        restore_whole = active and self.activity_fit_enabled() and self._fit_box is not None
         self.air_map_active = active
-        self._fit_box = None
-        if restore_whole:
-            self.fit_whole_map()
         self.display_settings_changed.emit()
 
     def set_aircraft_active(self, active: bool) -> None:
-        """驾驶飞机时停用自动放大并隐藏阵亡标记。"""
+        """驾驶飞机时隐藏阵亡标记。"""
         active = bool(active)
         if active == self._aircraft_active:
             return
-        restore_whole = active and self.activity_fit_enabled() and self._fit_box is not None
         self._aircraft_active = active
         self._refresh_death_marker_visibility()
-        self._fit_box = None
-        if restore_whole:
-            self.fit_whole_map()
         self.display_settings_changed.emit()
 
     def _square_viewport(self) -> int:
@@ -840,71 +997,30 @@ class MapView(QGraphicsView):
         """
         return float(screen_px) / max(float(self._zoom), 1e-6)
 
-    def activity_points(self) -> list[tuple[float, float]]:
-        """当前任务出生点与占领区；历史缓存只供淡显，不用于判断任务范围。"""
-        from ..agent.fitting import mission_activity_points
-        return [] if self._objs_stale else mission_activity_points(self._last_objs)
-
-    def _pan_activity_view(self, px: float, py: float) -> None:
-        if (not self.activity_edge_pan or self._fit_box is None or not self.activity_fit_enabled()
+    def _pan_fixed_crop(self, px: float, py: float) -> None:
+        """Follow a player near the edge while keeping the relevant grid in view."""
+        if (not self.fixed_crop_active() or self._area_editor is not None
+                or self._laying_out_crop
                 or not (0 <= px <= self._img_w and 0 <= py <= self._img_h)):
             return
-        # 等玩家进入边缘区才平移，滚动条会把视图限制在底图范围内。
-        viewport = self.viewport()
-        margin = self._square_viewport() * 0.15
-        position = self.viewportTransform().map(QPointF(px, py))
-        dx = round(position.x() - min(max(position.x(), margin), viewport.width() - margin))
-        dy = round(position.y() - min(max(position.y(), margin), viewport.height() - margin))
-        horizontal, vertical = self.horizontalScrollBar(), self.verticalScrollBar()
-        if dx:
-            horizontal.setValue(horizontal.value() + dx)
-        if dy:
-            vertical.setValue(vertical.value() + dy)
+        box = self.sceneRect()
+        if box.isEmpty():
+            return
+        coverage = self._fixed_grid.playable or self._fixed_grid.rect()
 
-    def fit_activity_area(self) -> bool:
-        """按任务静态要素适配；范围不变时不重复移动视角。"""
-        if not self.activity_fit_enabled() or self._base is None:
-            return False
-        pts = self.activity_points()
-        box = activity_bbox(pts)
-        if box is None:
-            return False                      # 没有图内元素: 保持现状, 下一帧再试
-        cx, cy, side = fit_square(box, self.activity_fill)
-        # 单个占领点/重合点不足以确定任务范围，等后续出生点；紧凑任务用下限而非永远拒绝。
-        if len(pts) < 2:
-            return False
-        side = min(max(side, 0.06), 1.0)
-        cx = min(max(cx, side / 2.0), 1.0 - side / 2.0)
-        cy = min(max(cy, side / 2.0), 1.0 - side / 2.0)
-        target = (cx, cy, side)
-        if self._fit_box is not None and all(abs(a - b) < 1e-5 for a, b in zip(target, self._fit_box)):
-            return True
-        self._fit_box = target
-        return self._apply_fit()
+        def origin(position, start, size, image_size, first, last):
+            desired = min(max(start, position - .85 * size), position - .15 * size)
+            first, last = min(first, position), max(last, position)
+            if last - first <= size + 1e-6:
+                desired = min(max(desired, last - size), first)
+            return min(max(desired, 0.0), max(0.0, image_size - size))
 
-    def _apply_fit(self, *, whole_map: bool = False) -> bool:
-        """正方形可视区**顶部对齐**：上方不留白，多余高度全部落在下方当 HUD 条。
-
-        窗口尺寸一变就重算（否则是按旧边长算的，元素会掉到框外）。
-        """
-        if (not whole_map and not self.activity_fit_enabled()) or self._fit_box is None or self._base is None:
-            return False
-        cx, cy, side = self._fit_box
-        vp = self.viewport()
-        vw, vh = max(1, vp.width()), max(1, vp.height())
-        square = min(vw, vh)
-        scale = square / (side * max(self._img_w, 1.0))
-        if scale <= 0:
-            return False
-        self.setViewportMargins(0, 0, 0, 0)          # 清掉旧版"裁方"留下的边距
-        self.resetTransform()
-        self.scale(scale, scale)
-        world_top = cy - side / 2.0
-        visible_h = vh / scale / max(self._img_h, 1.0)   # 视口高度换算成归一化高度
-        self.centerOn(cx * self._img_w, (world_top + visible_h / 2.0) * self._img_h)
-        self._strip_h = max(0, vh - square)
-        self._refresh_fitted_view()
-        return True
+        target_left = origin(px, box.left(), box.width(), self._img_w, coverage.left(), coverage.right())
+        target_top = origin(py, box.top(), box.height(), self._img_h, coverage.top(), coverage.bottom())
+        if abs(target_left - box.left()) <= 1e-6 and abs(target_top - box.top()) <= 1e-6:
+            return
+        self._position_fixed_crop(
+            QRectF(target_left, target_top, box.width(), box.height()), self._zoom)
 
     def _refresh_fitted_view(self) -> None:
         self._zoom = float(self.transform().m11())
@@ -918,15 +1034,24 @@ class MapView(QGraphicsView):
         self.guard_radius_changed.emit(self._guard_radius)
 
     def fit_whole_map(self) -> None:
-        """完整底图顶部对齐；不把整图冒充已识别的任务活动区。"""
-        if self.fixed_crop_active():
+        """完整底图顶部对齐；普通视角只显示整图，不再拟合任务活动区。"""
+        if self.fixed_crop_active() or self._base is None:
             return
-        previous = self._fit_box
-        try:
-            self._fit_box = (0.5, 0.5, 1.0)
-            self._apply_fit(whole_map=True)
-        finally:
-            self._fit_box = previous
+        cx, cy, side = .5, .5, 1.0
+        vp = self.viewport()
+        vw, vh = max(1, vp.width()), max(1, vp.height())
+        square = min(vw, vh)
+        scale = square / (side * max(self._img_w, 1.0))
+        if scale <= 0:
+            return
+        self.setViewportMargins(0, 0, 0, 0)          # 清掉旧版"裁方"留下的边距
+        self.resetTransform()
+        self.scale(scale, scale)
+        world_top = cy - side / 2.0
+        visible_h = vh / scale / max(self._img_h, 1.0)   # 视口高度换算成归一化高度
+        self.centerOn(cx * self._img_w, (world_top + visible_h / 2.0) * self._img_h)
+        self._strip_h = max(0, vh - square)
+        self._refresh_fitted_view()
 
     # ---- 缩放 ----
     def mousePressEvent(self, e):
@@ -1114,10 +1239,12 @@ class MapView(QGraphicsView):
     def set_scene_name(self, scene: str | None):
         if scene != self._scene_name:
             self.cancel_area_edit()
+            self.set_spawn_areas(())
         self._scene_name = scene
 
-    def load_image(self, img: QImage, *, new_scene: bool = False, map_info=None):
+    def load_image(self, img: QImage, *, new_scene: bool = False, map_info=None, public_level=None):
         self._radio_info = map_info
+        self._public_level = public_level
         pm = QPixmap.fromImage(img)
         first = self._base is None
         dimensions_changed = first or (pm.width(), pm.height()) != (self._img_w, self._img_h)
@@ -1130,7 +1257,7 @@ class MapView(QGraphicsView):
         self._img_w = max(pm.width(), 1)
         self._img_h = max(pm.height(), 1)
         self._scene.setSceneRect(0, 0, self._img_w, self._img_h)
-        self._map_grid = map_grid_bounds(map_info)
+        self._fixed_frame = fixed_map_frame(map_info, public_level)
         if trail is not None:
             self.restore_player_trail(trail)
         if dimensions_changed and (self._teammate_segments or self._teammate_aircraft_segments):
@@ -1139,25 +1266,29 @@ class MapView(QGraphicsView):
             self._redraw_teammate_deaths()
         self._refresh_fire_control_guides(self._last_objs)
         self._relayout_markers()
-        for item in self._area_items.values():
+        for item in chain(self._area_items.values(), self._spawn_area_items):
             item.layout_on_map(self._img_w, self._img_h)
         if self._area_editor:
             self._area_editor.redraw()
+        if not self.fixed_crop and self._fixed_crop_applied:
+            self._clear_fixed_crop_layout()
         if self.fixed_crop:
             if not self._layout_fixed_crop():
                 self.fit_whole_map()
             return
         if self.settings.follow_player:
+            self._layout_follow_grid()
             if (first or new_scene) and self._area_editor is None and (
                     self._player_obj is None or self._objs_stale):
                 self.fit_whole_map()
             elif dimensions_changed:
                 self.refresh_display()
-        elif first or (self._area_editor is None and self._fit_box is None and not self._fit_locked):
-            self.fit_whole_map()
+        else:
+            if self._fixed_grid.isVisible():
+                self._fixed_grid.hide()
+            if first or (self._area_editor is None and not self._fit_locked):
+                self.fit_whole_map()
         self._rebuild_marker_sizes()          # 标点尺寸随缩放而变(封顶), 尺寸真变了才重建
-        if self._fit_box is not None and self.activity_fit_enabled():
-            self._apply_fit()                # 底图分辨率改变后按归一化任务范围重算
 
     # ---- 地图对象渲染 ----
     def last_objects(self) -> list[MapObj]:
@@ -1245,7 +1376,7 @@ class MapView(QGraphicsView):
         if not objs:
             self._set_banner(tr(BANNER_EMPTY))    # 连上一帧都没有: 明说"在等实时帧"
             return
-        self._last_objs = list(objs)          # 自适应包围盒要用它
+        self._last_objs = list(objs)          # 重绘/缩放时复用它
         self._public_layout = public_layout
         # 只替换图元，不重启定时器；高频遥测刷新不能把慢闪一直重置到红色。
         self._fire_control_items.clear()
@@ -1331,7 +1462,7 @@ class MapView(QGraphicsView):
             if follow:
                 self.centerOn(px, py)
             elif not stale and not public_layout:
-                self._pan_activity_view(px, py)
+                self._pan_fixed_crop(px, py)
         else:
             # 玩家对象消失 -> 可能死亡
             if (record_tracks and not stale and not public_layout
@@ -1986,8 +2117,8 @@ class MapView(QGraphicsView):
 
         radius = self.px_to_scene(shapes.player_len() / 2 + 3.0)
         rect = QRectF(x - radius, y - radius, 2 * radius, 2 * radius)
-        self._area_boundaries.show_boundaries(rect, (item for item in self._area_items.values()
-                                                     if item.boundary_near(rect)))
+        areas = chain(self._area_items.values(), self._spawn_area_items)
+        self._area_boundaries.show_boundaries(rect, (item for item in areas if item.boundary_near(rect)))
 
     def _marker_screen_px(self) -> float:
         """标点当前应有的**屏幕**像素尺寸: 随缩放, 14~24px 封底封顶。"""
@@ -2050,6 +2181,19 @@ class MapView(QGraphicsView):
 
     def current_scheme(self) -> Scheme | None:
         return self._scheme
+
+    def set_spawn_areas(self, areas, bounds=None):
+        bounds = task_crop_bounds(bounds) if areas else None
+        if areas == self._spawn_areas and bounds == self._spawn_bounds:
+            return
+        self._spawn_areas = areas
+        self._spawn_bounds = bounds
+        for item in self._spawn_area_items:
+            self._scene.removeItem(item)
+        self._spawn_area_items = [AreaItem(area, self._img_w, self._img_h, clip_bounds=bounds) for area in areas]
+        for item in self._spawn_area_items:
+            self._scene.addItem(item)
+        self.refresh_annotation_proximity()
 
     def _rebuild_areas(self):
         for item in self._area_items.values():
@@ -2167,7 +2311,8 @@ class MapView(QGraphicsView):
             menu.deleteLater()
 
     def _editable_annotation(self, it):
-        return isinstance(it, (MarkerItem, AreaItem)) and it.parentItem() is None
+        return (isinstance(it, (MarkerItem, AreaItem)) and it.parentItem() is None
+                and bool(it.flags() & QGraphicsItem.GraphicsItemFlag.ItemIsSelectable))
 
     def _annotation_at(self, pos, annotations):
         for item in annotations:

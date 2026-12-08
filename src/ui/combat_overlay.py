@@ -110,6 +110,21 @@ class _CombatCard(QFrame):
         self._expires_at = now + self._duration
         self.progress.setValue(self.progress.maximum())
 
+    def set_bilingual(self, title: str, translated: str, original: str) -> None:
+        color = "#a9c8ff"
+        self._accent.setStyleSheet(f"background: {color}; border-radius: 1px;")
+        self._style_label(self.title, 12, color, bold=True)
+        self.title.setText(self.title.fontMetrics().elidedText(title, Qt.ElideRight, 300))
+        for label, text in ((self.primary, translated), (self.secondary, original)):
+            label.setFixedWidth(300)
+            label.setWordWrap(True)
+            label.setText(text)
+            label.setFixedHeight(label.heightForWidth(label.width()))
+        self.detail.hide()
+        self.value.hide()
+        self.setFixedWidth(335)
+        self.summary = f"{title}\n{translated}\n{original}"
+
     def update_progress(self, now: float) -> bool:
         remaining = self._expires_at - now
         if remaining <= 0:
@@ -147,6 +162,10 @@ class CombatOverlay(QWidget):
         self._rows_lay.setContentsMargins(0, 0, 0, 0)
         self._rows_lay.setSpacing(2)
         lay.addLayout(self._rows_lay)
+        self._briefing_card = _CombatCard(self, scrolling=False)
+        self._briefing_card.progress.hide()
+        self._briefing_card.hide()
+        lay.addWidget(self._briefing_card, alignment=Qt.AlignRight)
         self._chat_lay = QVBoxLayout()
         self._chat_lay.setSpacing(2)
         lay.addLayout(self._chat_lay)
@@ -199,21 +218,10 @@ class CombatOverlay(QWidget):
     # ------------------------------------------------------------------ 清理
     def add_translation(self, message, translated: str) -> None:
         card = _CombatCard(self, scrolling=False)
-        color = "#a9c8ff"
-        card._accent.setStyleSheet(f"background: {color}; border-radius: 1px;")
-        card._style_label(card.title, 12, color, bold=True)
         title = message.sender + (f" · {message.channel}" if message.channel else "")
-        card.title.setText(card.title.fontMetrics().elidedText(title, Qt.ElideRight, 300))
-        for label, text in ((card.primary, translated), (card.secondary, message.text)):
-            label.setFixedWidth(300)
-            label.setWordWrap(True)
-            label.setText(text)
-        card.detail.hide()
-        card.value.hide()
-        card.setFixedWidth(335)
+        card.set_bilingual(title, translated, message.text)
         card.progress.setStyleSheet("QProgressBar { border: none; background: #32414b; }"
                                    "QProgressBar::chunk { background: #a9c8ff; }")
-        card.summary = f"{title}\n{translated}\n{message.text}"
         card.start(self._clock(), 12.0)
         self._chat_lay.addWidget(card, alignment=Qt.AlignRight)
         self._chat_rows.append(card)
@@ -222,6 +230,16 @@ class CombatOverlay(QWidget):
         card.show()
         self._update_timer()
         self._fit_contents()
+
+    def show_briefing(self, title: str, translated: str, original: str) -> None:
+        self._briefing_card.set_bilingual(title, translated, original)
+        self._briefing_card.show()
+        self._fit_contents()
+
+    def hide_briefing(self) -> None:
+        if not self._briefing_card.isHidden():
+            self._briefing_card.hide()
+            self._fit_contents()
 
     def clear_translations(self) -> None:
         for card in self._chat_rows:

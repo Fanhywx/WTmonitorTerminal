@@ -62,6 +62,17 @@ class StateSample:
     flaps_pct: float | None = None
 
 
+def indicator_vehicle_type(data: dict | None) -> str:
+    """Return a specific vehicle ID, independently of the aircraft instruments."""
+    if not isinstance(data, dict) or data.get("valid") is not True:
+        return ""
+    value = data.get("type")
+    if not isinstance(value, str):
+        return ""
+    vehicle = value.strip().rsplit("/", 1)[-1].casefold()
+    return "" if vehicle.startswith("dummy_") or vehicle in ("none", "unknown") else vehicle
+
+
 def parse_indicators(d: dict | None, invert_pitch: bool = True, invert_roll: bool = True) -> Attitude | None:
     """d 为 /indicators 的 JSON dict；不可用返回 None（姿态仪转"无信号"，不画假读数）。"""
     if not isinstance(d, dict) or not d.get("valid"):

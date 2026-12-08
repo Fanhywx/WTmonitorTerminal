@@ -20,6 +20,8 @@ Windows 桌面战术面板，汇总 War Thunder 本地 `127.0.0.1:8111` 接口�
 ## 主要功能
 
 - 实时战术地图、轨迹、出生点和占领区显示。
+- 陆战历史热力图可在「地图显示」或「地图库」中叠加，支持调整透明度、对比度和红蓝强度。
+- 陆战剩余时间根据双方已识别名单和地图可见单位估算。
 - 地图缓存、地图库管理、人工命名和重复底图整理。
 - 实战地图可按实际网格和距离固定裁切。地图库可预览已收录的任务范围。
 - 地图坐标呼叫会闪烁提示，带方位的空袭呼叫会在地图边缘显示角度。
@@ -39,7 +41,7 @@ Windows 桌面战术面板，汇总 War Thunder 本地 `127.0.0.1:8111` 接口�
 
 程序只读取本地战术接口，不注入、不读取游戏内存、不修改游戏文件。可显示的信息取决于游戏接口实际提供的数据。
 
-完整便携包使用空白昵称与默认配置，内置 228 张地图的底图、缩略图及可用的公开任务布局。首次使用后，个人地图、方案和界面偏好保存在程序目录的 `data` 中，昵称保存在 `config.yaml` 中。
+完整便携包使用空白昵称与默认配置，内置 229 张地图的底图、缩略图、可用的公开任务布局和 55 张历史热力图。首次使用后，个人地图、方案和界面偏好保存在程序目录的 `data` 中，昵称保存在 `config.yaml` 中。
 
 手机显示需在程序中手动开启，并使用面板列出的局域网地址。
 
@@ -54,6 +56,8 @@ py -3.12 -m venv .venv
 ~~~
 
 默认配置见 [config.example.yaml](config.example.yaml)。需要自定义时，将它复制为 config.yaml。昵称也可在程序内设置。程序运行后会将本地数据保存在 data 目录，实时地图来自游戏本地 8111 接口。预缓存地图库随 Windows 发布包提供。
+
+从源码运行时，如需启用历史热力图，从 [v1.1.10 完整便携包](https://github.com/Fish-Fy/WTmonitorTerminal/releases/download/v1.1.10/WTMonitorTerminal-v1.1.10-Windows-x64.zip) 取出 `_internal/heatmaps/heatmaps.zip`，放到源码目录下的 `data/heatmaps.zip`，保留 ZIP 原样。热力图由 WT-Heatmaps 提供，署名和 CC BY-NC-SA 4.0 许可见 [WT-Heatmaps.txt](assets/WT-Heatmaps.txt)。
 
 如需构建 Windows 可执行文件，先在虚拟环境安装 PyInstaller，再运行打包.bat。
 
@@ -101,6 +105,8 @@ Existing portable installations can use Check for Updates. Starting with v1.1.6,
 ### Main features
 
 - Live tactical map with movement trails, spawn points, and capture zones.
+- Historical ground battle heatmaps with opacity, contrast, and red and blue intensity controls in Map Display and Map Library.
+- Ground battle time estimates based on the detected rosters and units visible on the map.
 - Map caching and library management, including manual map naming and duplicate map cleanup.
 - Fixed Crop uses the live map's grid and distance scale. The map library can preview known mission boundaries.
 - Grid callouts flash on the map, and air raid callouts with a bearing display the direction at the map edge.
@@ -120,7 +126,7 @@ Starting with v1.1.1, the desktop terminal and phone view support Simplified Chi
 
 The terminal runs externally and reads game data only through the local tactical interface. It does not inject code into the game, read game memory, or modify game files. The information it can display depends on what the game exposes through that interface.
 
-The full portable package ships with a blank nickname and default settings. It includes 227 map images and thumbnails, plus available public mission layouts. After first use, the terminal stores personal maps, plans, and interface preferences in the program folder's `data` directory. It stores your nickname in `config.yaml`.
+The full portable package ships with a blank nickname and default settings. It includes 229 maps with base images, thumbnails, and available public mission layouts, along with 55 historical heatmaps. After first use, the terminal stores personal maps, plans, and interface preferences in the program folder's `data` directory. It stores your nickname in `config.yaml`.
 
 To use the phone view, enable it in the terminal and open the local network address shown in the panel.
 
@@ -135,6 +141,8 @@ py -3.12 -m venv .venv
 ~~~
 
 See [config.example.yaml](config.example.yaml) for defaults. Copy it to config.yaml to customize settings, or set your nickname in the app. The app stores local data under data and reads live maps from the game's local interface on port 8111. The pre-cached map library ships with the Windows release.
+
+To enable historical heatmaps when running from source, copy `_internal/heatmaps/heatmaps.zip` from the [v1.1.10 full portable package](https://github.com/Fish-Fy/WTmonitorTerminal/releases/download/v1.1.10/WTMonitorTerminal-v1.1.10-Windows-x64.zip) to `data/heatmaps.zip` in the source directory. Keep the inner ZIP intact. See [WT-Heatmaps.txt](assets/WT-Heatmaps.txt) for attribution and the CC BY-NC-SA 4.0 license.
 
 To build the Windows executable, install PyInstaller in the virtual environment and run 打包.bat.
 

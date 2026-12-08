@@ -155,6 +155,20 @@ def history_notes(data_root):
 
 
 def check_latest(client, current):
+    return _from_release_feeds(client, lambda metadata: identify_release(metadata, current))
+
+
+def latest_release_notes(client):
+    def read_metadata(metadata):
+        if metadata.get("draft") or metadata.get("prerelease"):
+            raise ValueError("Expected a public stable release")
+        notes = metadata.get("body")
+        return metadata["tag_name"], notes[:MAX_NOTES].strip() if isinstance(notes, str) else ""
+
+    return _from_release_feeds(client, read_metadata)
+
+
+def _from_release_feeds(client, read_metadata):
     gitee_feed = f"https://gitee.com/api/v5/repos/{GITEE_REPO}/contents/update-manifest.json"
     for feed in (API_URL, gitee_feed):
         try:
@@ -165,7 +179,7 @@ def check_latest(client, current):
                 metadata = json.loads(base64.b64decode(metadata["content"]))
             if not isinstance(metadata, dict) or not version_key(metadata.get("tag_name")):
                 raise ValueError("invalid tag")
-            return identify_release(metadata, current)
+            return read_metadata(metadata)
         except (httpx.HTTPError, UpdateError, ValueError, AttributeError, KeyError, TypeError) as error:
             if feed == gitee_feed:
                 raise UpdateError(tr("无法从官方发布源取得可验证的版本信息。")) from error

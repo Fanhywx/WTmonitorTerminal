@@ -38,7 +38,7 @@ a = Analysis(
         "PySide6.QtCharts", "PySide6.QtDataVisualization", "PySide6.QtSql",
         "PySide6.QtTest", "PySide6.QtSensors", "PySide6.QtSerialPort",
         "PySide6.QtDesigner", "PySide6.QtHelp", "PySide6.QtOpenGLWidgets",
-        "numpy", "PIL",
+        "numpy",
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,

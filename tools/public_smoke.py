@@ -83,6 +83,17 @@ def run():
                     require(window.update_button.text() == "检查更新", "更新入口未显示")
                     require((resources / "install_update.ps1").is_file(), "更新辅助程序未打包")
                     report["update_controls"] = True
+                from src.agent.heatmaps import BUNDLED_HEATMAP_PACK
+                if (resources / BUNDLED_HEATMAP_PACK).is_file():
+                    heatmap = window._heatmaps.find("avg_abandoned_factory")
+                    require(heatmap is not None and heatmap.bounds is not None, "内置热力图或实战坐标未加载")
+                    decoded = QImage.fromData(heatmap.read(), "WEBP")
+                    require((decoded.width(), decoded.height()) == heatmap.size, "WebP 热力图未解码")
+                    require((resources / "licenses/WT-Heatmaps.txt").is_file(), "热力图署名缺失")
+                    report["bundled_heatmap"] = True
+                require(not hasattr(window, "_sortie_briefing") and not hasattr(window, "_tigris_chime"),
+                        "公开版保留了本地载具音频")
+                report["local_vehicle_audio_excluded"] = True
                 dialog = QInputDialog.getText
                 QInputDialog.getText = lambda *args, **kwargs: ("示例玩家", True)
                 try:

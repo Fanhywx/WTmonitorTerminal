@@ -16,12 +16,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .fitting import ACTIVITY_FILL_RANGE, DEFAULT_ACTIVITY_FILL, DEFAULT_FOLLOW_ZOOM, FOLLOW_ZOOM_RANGE
+from .fitting import DEFAULT_FOLLOW_ZOOM, FOLLOW_ZOOM_RANGE
 from .live_maps import MAP_MODES
 from ..i18n import DEFAULT_LANGUAGE, normalize_language
 
 UI_STATE_FILE = "ui_state.json"
 WINDOW_LAYOUTS = {"auto": "自动", "landscape": "横屏", "portrait": "竖屏"}
+HEATMAP_CONTROLS = {
+    "heatmap_opacity": ("透明度", 100),
+    "heatmap_contrast": ("对比度", 200),
+    "heatmap_red": ("红色强度", 200),
+    "heatmap_blue": ("蓝色强度", 200),
+}
+HEATMAP_SWITCHES = ("heatmap_live", "heatmap_library")
 
 # 面板 key -> 标题(右键「面板」子菜单与折叠标题共用)
 LABELS: dict[str, str] = {
@@ -63,8 +70,6 @@ class UiPrefs:
     teammate_trails: bool = False
     teammate_deaths: bool = False
     teammate_heading: bool = False
-    activity_fill: float = DEFAULT_ACTIVITY_FILL
-    activity_edge_pan: bool = True
     fixed_crop: bool = False
     follow_zoom: float = DEFAULT_FOLLOW_ZOOM
     # 叠加显示开关(姿态仪/仪表…): None = 没动过(用 config.yaml→attitude.show), 存的是"开着的项"
@@ -80,9 +85,17 @@ class UiPrefs:
     chat_translation: bool = False
     show_ticket_eta: bool = True
     window_layout: str = "auto"
+    window_geometry: tuple[int, int, int, int] | None = None
+    window_maximized: bool = False
     desktop_map_mode: str = "follow"
     phone_map_mode: str = "follow"
     roster_name_width: int = 150
+    heatmap_live: bool = False
+    heatmap_library: bool = False
+    heatmap_opacity: int = 55
+    heatmap_contrast: int = 100
+    heatmap_red: int = 100
+    heatmap_blue: int = 100
 
     @classmethod
     def defaults(cls) -> "UiPrefs":
@@ -141,7 +154,7 @@ class UiPrefs:
         out: dict[str, Any] = {}
         for key in LABELS:
             out[key] = {"visible": self.visible(key), "collapsed": self.collapsed(key)}
-        # _flags 只保存开关、比例与显示项偏好。
+        # _flags 保存界面显示偏好与窗口状态。
         out["_flags"] = {
             "language": self.language,
             "window_layout": self.window_layout,
@@ -161,14 +174,17 @@ class UiPrefs:
             "teammate_trails": self.teammate_trails,
             "teammate_deaths": self.teammate_deaths,
             "teammate_heading": self.teammate_heading,
-            "activity_fill": self.activity_fill,
-            "activity_edge_pan": self.activity_edge_pan,
             "fixed_crop": self.fixed_crop,
             "follow_zoom": self.follow_zoom,
             "overlay_items": (None if self.overlay_items is None else list(self.overlay_items)),
             "overlay_items_ground": (None if self.overlay_items_ground is None
                                      else list(self.overlay_items_ground)),
         }
+        if self.window_geometry is not None:
+            out["_flags"]["window_geometry"] = list(self.window_geometry)
+            out["_flags"]["window_maximized"] = self.window_maximized
+        for key in (*HEATMAP_SWITCHES, *HEATMAP_CONTROLS):
+            out["_flags"][key] = getattr(self, key)
         return out
 
     @classmethod
@@ -178,6 +194,12 @@ class UiPrefs:
             return p
         flags = raw.get("_flags")
         if isinstance(flags, dict):
+            for key in HEATMAP_SWITCHES:
+                setattr(p, key, _bool(flags.get(key), getattr(p, key)))
+            for key, (_, maximum) in HEATMAP_CONTROLS.items():
+                value = flags.get(key)
+                if type(value) is int and 0 <= value <= maximum:
+                    setattr(p, key, value)
             name_width = flags.get("roster_name_width")
             if type(name_width) is int and 24 <= name_width <= 4096:
                 p.roster_name_width = name_width
@@ -185,6 +207,12 @@ class UiPrefs:
             layout = flags.get("window_layout")
             if isinstance(layout, str) and layout in WINDOW_LAYOUTS:
                 p.window_layout = layout
+            geometry = flags.get("window_geometry")
+            if (isinstance(geometry, list) and len(geometry) == 4
+                    and all(type(value) is int and abs(value) < 2**30 for value in geometry)
+                    and geometry[2] > 0 and geometry[3] > 0):
+                p.window_geometry = tuple(geometry)
+                p.window_maximized = _bool(flags.get("window_maximized"), False)
             for key in ("desktop_map_mode", "phone_map_mode"):
                 mode = flags.get(key)
                 if isinstance(mode, str) and mode in MAP_MODES:
@@ -201,8 +229,6 @@ class UiPrefs:
             p.teammate_trails = _bool(flags.get("teammate_trails"), p.teammate_trails)
             p.teammate_deaths = _bool(flags.get("teammate_deaths"), p.teammate_deaths)
             p.teammate_heading = _bool(flags.get("teammate_heading"), p.teammate_heading)
-            p.activity_fill = _number_in_range(flags.get("activity_fill"), ACTIVITY_FILL_RANGE, p.activity_fill)
-            p.activity_edge_pan = _bool(flags.get("activity_edge_pan"), p.activity_edge_pan)
             p.fixed_crop = _bool(flags.get("fixed_crop"), p.fixed_crop)
             p.follow_zoom = _number_in_range(flags.get("follow_zoom"), FOLLOW_ZOOM_RANGE, p.follow_zoom)
             gr = flags.get("guard_radius")

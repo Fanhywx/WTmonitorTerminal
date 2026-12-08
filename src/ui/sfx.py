@@ -1,7 +1,7 @@
-"""播放 config.yaml 中 alerts.sound_file 指定的自定义威胁告警音效。
+"""播放自定义威胁告警、内置载具提示音和出击广播。
 
 音频触发范围：
-  * 只有**威胁告警**(附近队友连续阵亡 / 同一人连续击杀绕后)走这里;
+  * 威胁告警使用 config.yaml → alerts.sound_file，匈牙利虎识别使用内置双响；
     低油 / 临界迎角 / 我被击落依旧只有状态栏文字, 永远不发声。
   * 集中管理 QSoundEffect 等音频接口。
   * 路径为空 / 文件不存在 / 无声卡 = 静音, 绝不报错、绝不崩。
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QUrl
+from PySide6.QtCore import QObject, QUrl, Signal
 
 
 def _sound_effect_cls():
@@ -87,3 +87,49 @@ class Sfx:
             eff.play()
         except Exception:
             pass                                # 播放失败不值得打断对局
+
+
+class SpeechAudio(QObject):
+    """长音频播放器，字幕使用音轨当前播放位置。"""
+
+    position_changed = Signal(int)
+    finished = Signal()
+
+    def __init__(self, parent=None, volume: float = .55):
+        super().__init__(parent)
+        self._volume = volume
+        self._player = None
+
+    def play(self, path: Path) -> bool:
+        if not path.is_file():
+            return False
+        try:
+            if self._player is None:
+                from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+
+                player = QMediaPlayer(self)
+                output = QAudioOutput(player)
+                output.setVolume(self._volume)
+                player.setAudioOutput(output)
+                player.positionChanged.connect(self.position_changed.emit)
+                player.mediaStatusChanged.connect(self._media_status)
+                player.errorOccurred.connect(self._error)
+                self._player = player
+                self._output = output
+            self._player.setSource(QUrl.fromLocalFile(str(path.resolve())))
+            self._player.play()
+            return True
+        except Exception:
+            return False
+
+    def stop(self) -> None:
+        if self._player is not None:
+            self._player.stop()
+            self._player.setSource(QUrl())
+
+    def _media_status(self, status) -> None:
+        if status == self._player.MediaStatus.EndOfMedia:
+            self.finished.emit()
+
+    def _error(self, *_args) -> None:
+        self.finished.emit()

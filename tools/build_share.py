@@ -25,6 +25,27 @@ sys.path.insert(0, str(ROOT))
 import yaml
 from src.config import Config, load_config
 from src import updater
+from src.agent.heatmaps import BUNDLED_HEATMAP_PACK, HeatmapArchive
+
+
+def strip_local_audio_sections(source: str) -> str:
+    kept = []
+    inside = False
+    for line in source.splitlines(keepends=True):
+        marker = line.strip()
+        if marker == "# BEGIN LOCAL AUDIO":
+            if inside:
+                raise ValueError("Nested local audio section")
+            inside = True
+        elif marker == "# END LOCAL AUDIO":
+            if not inside:
+                raise ValueError("Unmatched local audio end marker")
+            inside = False
+        elif not inside:
+            kept.append(line)
+    if inside:
+        raise ValueError("Unclosed local audio section")
+    return "".join(kept)
 
 
 def public_config():
@@ -259,6 +280,7 @@ def main():
     parser.add_argument("--include-maps", action="store_true", help="附带现存底图、缩略图及公开任务资料")
     parser.add_argument("--source-smoke", action="store_true", help="在隔离的公开版源码副本中自检，避免启动临时 EXE")
     parser.add_argument("--light-base", help="从指定已发布版本的程序更新包生成轻量包，例如 v1.1.5")
+    parser.add_argument("--heatmaps", type=Path, help="经审查的 WT-Heatmaps WebP 数据包")
     args = parser.parse_args()
     if args.version and not re.fullmatch(r"v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", args.version):
         parser.error("版本号格式应为 v1.0.0 或 1.0.0")
@@ -294,9 +316,14 @@ def main():
     for source in source_files:
         if not source.is_file() or "__pycache__" in source.parts:
             continue
-        destination = stage / source.relative_to(ROOT)
+        relative = source.relative_to(ROOT)
+        if relative == Path("src/ui/sortie_briefing.py"):
+            continue
+        destination = stage / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         text = source.read_text(encoding="utf-8")
+        if relative == Path("src/ui/main_window.py"):
+            text = strip_local_audio_sections(text)
         if nick:
             text = re.sub(re.escape(nick), "示例玩家", text, flags=re.IGNORECASE)
         destination.write_text(text, encoding="utf-8")
@@ -306,11 +333,33 @@ def main():
         public_config(), allow_unicode=True, sort_keys=False)
     (stage / "config.yaml").write_text(config, encoding="utf-8")
     package_data = [("config.yaml", "."), ("src/web/static", "src/web/static")]
-    for asset in ("assets/app.ico", "assets/fonts/rajdhani/Rajdhani-Bold.ttf", "assets/fonts/rajdhani/OFL.txt"):
+    for asset in ("assets/app.ico", "assets/fonts/rajdhani/Rajdhani-Bold.ttf",
+                  "assets/fonts/rajdhani/OFL.txt"):
         destination = stage / asset
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / asset, destination)
         package_data.append((asset, Path(asset).parent.as_posix()))
+    heatmap_count = 0
+    if args.heatmaps:
+        destination = stage / BUNDLED_HEATMAP_PACK
+        destination.parent.mkdir()
+        shutil.copyfile(args.heatmaps, destination)
+        with zipfile.ZipFile(destination) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+            levels = manifest["images"]
+            if not levels or set(archive.namelist()) != {"manifest.json", *(entry["file"] for entry in levels.values())}:
+                raise ValueError("Unexpected contents in heatmap archive")
+        heatmaps = HeatmapArchive(stage, stage)
+        for level in levels:
+            if (asset := heatmaps.find(level)) is None or asset.bounds is None:
+                raise ValueError(f"Invalid bundled heatmap or missing map bounds: {level}")
+            asset.read()
+        heatmap_count = len(levels)
+        package_data.append((BUNDLED_HEATMAP_PACK.as_posix(), BUNDLED_HEATMAP_PACK.parent.as_posix()))
+        attribution = "licenses/WT-Heatmaps.txt"
+        (stage / attribution).parent.mkdir(exist_ok=True)
+        shutil.copyfile(ROOT / "assets/WT-Heatmaps.txt", stage / attribution)
+        package_data.append((attribution, "licenses"))
     if release_version:
         (stage / updater.VERSION_FILE).write_text("v" + release_version + "\n", encoding="ascii")
         shutil.copyfile(ROOT / "assets/install_update.ps1", stage / "install_update.ps1")
@@ -453,6 +502,7 @@ coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='WTMonitorTermina
                                      for file in path.rglob("*") if file.is_file())
             else:
                 app_resources.add((target / path.name).as_posix())
+        app_resources.discard((Path("_internal") / BUNDLED_HEATMAP_PACK).as_posix())
         app_resources.update(name for name in program_files(payload) if name.startswith("_internal/map-updates/"))
         light_details = build_light_archive(payload, release / updater.asset_name(args.light_base),
                                             args.light_base, target_tag, light_zip, app_resources)
@@ -464,7 +514,7 @@ coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='WTMonitorTermina
     if light_output and light_zip.stat().st_size >= update_zip.stat().st_size:
         raise RuntimeError("轻量更新包体积未小于完整程序更新包")
     report = {**save_archive(full_zip, output), "version": version,
-              "privacy": privacy, "smoke_test": smoke, "bundled_maps": map_count}
+              "privacy": privacy, "smoke_test": smoke, "bundled_maps": map_count, "bundled_heatmaps": heatmap_count}
     if update_output:
         report["program_update"] = save_archive(update_zip, update_output)
     if light_output:

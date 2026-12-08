@@ -21,7 +21,7 @@ from .mapobj import parse_map_objects, MapObj
 from .live_maps import HUD_MAP, map_geometry
 from .battle import DEFAULT_OFFLINE_GRACE
 from .hudmsg import parse_hudmsg, HudEvent
-from .telemetry import parse_indicators
+from .telemetry import indicator_vehicle_type, parse_indicators
 
 
 log = logging.getLogger(__name__)
@@ -119,6 +119,8 @@ class Poller(QThread):
     connection_changed = Signal(bool)
     state_changed = Signal(dict)              # 原始 /state 全字段
     indicators_changed = Signal(object)       # 解析后的 Attitude(符号已按真机标定翻正) | None
+    vehicle_type_changed = Signal(str)       # 有效战区内读到的明确载具型号，不含占位符
+    vehicle_type_observed = Signal(str)      # 同型号跨局也必须送给按局处理的订阅者
     battle_state_changed = Signal(bool)       # map_info.valid 翻转: True=在对局里 False=离开/回大厅
     mission_status_changed = Signal(str)      # /mission.json 的总体状态（包括结算时的 success/fail）
     map_changed = Signal(object, object)      # (QImage, scene_name)
@@ -176,6 +178,7 @@ class Poller(QThread):
         have_img = False
         map_ready = False                  # 对象必须归属到已确认的底图，换图下载失败时先等
         mi_raw: dict[str, Any] = {}
+        last_vehicle_type = ""
         # /hudmsg 是双游标增量接口(裸 GET 返回 400)
         last_evt_id = 0
         last_dmg_id = 0
@@ -254,6 +257,7 @@ class Poller(QThread):
                         offline_at = failed_at
                         have_img = False       # 掉线/重开后底图与 gen 都不能信, 下一轮重新取
                         map_ready = False
+                        mi_raw = {}
                         last_gen = None
                         seen_huds.clear()
                         checked_map_raw = None
@@ -264,12 +268,15 @@ class Poller(QThread):
                 # /indicators 姿态仪数据源(~1.1KB): 解析后发 Attitude, 符号按 config.attitude 翻正
                 if self._stop.is_set():
                     break
+                vehicle_type = ""
                 if now >= next_ind:
                     next_ind = now + period_ind
                     try:
                         at = self.cfg.attitude
+                        indicators = await client.fetch_indicators()
+                        vehicle_type = indicator_vehicle_type(indicators)
                         self.indicators_changed.emit(
-                            parse_indicators(await client.fetch_indicators(),
+                            parse_indicators(indicators,
                                              invert_pitch=at.invert_pitch, invert_roll=at.invert_roll))
                     except Exception:
                         self.indicators_changed.emit(None)
@@ -348,6 +355,12 @@ class Poller(QThread):
                                          and last_gen == gen and last_view == view)
                     except Exception:
                         log.debug("map_info/map.img 拉取失败", exc_info=True)
+
+                if mi_raw.get("valid") and vehicle_type:
+                    self.vehicle_type_observed.emit(vehicle_type)
+                    if vehicle_type != last_vehicle_type:
+                        last_vehicle_type = vehicle_type
+                        self.vehicle_type_changed.emit(vehicle_type)
 
                 # 先确认底图，再送这一轮的对象；否则起飞时的跑道会写到上一张陆战小图。
                 if self._stop.is_set():

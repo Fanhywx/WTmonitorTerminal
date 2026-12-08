@@ -5,12 +5,13 @@ from collections import deque
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from math import isfinite
 from pathlib import Path
 from threading import Event
 from typing import Any
 
-from PySide6.QtCore import QItemSelectionModel, Qt, QTimer, QSignalBlocker
+from PySide6.QtCore import QItemSelectionModel, QRect, Qt, QTimer, QSignalBlocker
 from PySide6.QtGui import QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QWidget, QSplitter, QHBoxLayout, QVBoxLayout, QLabel,
@@ -26,23 +27,26 @@ from ..agent.chat_translation import ChatTranslator
 from ..agent import mapimg
 from ..agent import mapstatics
 from ..agent import task_layout
+from ..agent.heatmaps import HeatmapArchive, HeatmapPackStatus, heatmap_placement
+from ..agent.spawn_detection import MODES as SPAWN_MODES, layout_areas
 from ..agent.mapinfo import MapInfo
 from ..agent.live_maps import LIVE_FRAME_SEC, LiveMaps, MAP_MODES, map_geometry
-from ..agent.roster import CombatEvent, Roster, parse_line, normalize_key
+from ..agent.roster import CombatEvent, Roster, normalize_key, parse_line, player_key
 from ..agent.battle import BattleWatcher, FINISHED_MISSION_STATUSES, SELF_QUIT
-from ..agent.tickets import TicketEstimate
+from ..agent.tickets import TicketEstimate, estimate_population
 from ..agent.killcorr import KillCorrelator
 from ..agent.threatwatch import NearbyDeathNotice, NearbyDeathWatch, RampageNotice, RampageWatch
 from ..agent.events import build_feed
 from ..agent.alerts import AlertEngine
 from ..agent.telemetry import parse_state
-from ..agent.uiprefs import LABELS as PANEL_LABELS, UiPrefs, WINDOW_LAYOUTS
+from ..agent.uiprefs import HEATMAP_CONTROLS, HEATMAP_SWITCHES, LABELS as PANEL_LABELS, UiPrefs, WINDOW_LAYOUTS
 from ..store.areas import AREA_TYPES
 from ..store.models import MARKER_TYPES, Scheme
 from ..store import markers as markers_store
 from ..updater import REPOSITORY
 from .browser_links import open_https_link
 from .collapsible import CollapsibleBox
+from .heatmap_layer import HeatmapLayer
 from .area_items import AreaItem
 from .map_view import MapView, MarkerItem
 from .submenu_aim import AimMenu
@@ -141,6 +145,9 @@ class MainWindow(FramelessWindow):
 
         # 界面偏好(右列面板显隐/折叠)。只存 6 个布尔值 —— 与"载具识别不落盘"是两码事。
         self.ui_prefs = ui_prefs
+        self._heatmaps = HeatmapArchive(self.data_root, update_resources or root)
+        self._heatmap_target = (None, None, None, False)
+        self.heatmap_status = ""
         self._chat_status = tr("已开启，等待外语消息")
         self._chat_translator = ChatTranslator(self)
         self._chat_translator.translated.connect(self._on_chat_translated)
@@ -158,8 +165,9 @@ class MainWindow(FramelessWindow):
         self._ticket_scene = None
         # 击杀文案 ↔ 地图图标消失关联(敌我判定补强): 帧史/锚点/延迟判定, 全部本局内存
         self._killcorr = KillCorrelator()
-        self._pending_kills: list[tuple[Any, float, int]] = []   # (解析后击杀事件, 局内秒, 已判次数)
-        self._corr_seen: set[tuple[str, str, float]] = set()     # 同一次击杀的重复文案只判一次
+        self._killcorr_timer = QTimer(self, singleShot=True, interval=500)
+        self._killcorr_timer.timeout.connect(self._flush_kill_judgments)
+        self._corr_seen: set[tuple[str, str, float]] = set()     # 同一次击杀的重复文案只报一次
         # 威胁告警检测附近队友连续阵亡和同一玩家连续击杀。
         # 半径: 面板里调过(ui_state.json)优先, 否则用 config.yaml; 时钟由调用处显式传 now
         ac = cfg.alerts
@@ -172,7 +180,6 @@ class MainWindow(FramelessWindow):
         oc = cfg.combat_overlay
         self._combat_overlay = CombatOverlay(ttl=oc.ttl, max_rows=oc.max_rows) if oc.enabled else None
         self.clear_log: list[str] = []          # 每次清空的原因留痕(悬案终结器)
-        self._fit_pending = False             # 换图后等第一帧完整对象再做可活动区域自适应
         self._veh_kind = "unknown"            # 我在开的载体类型: air/ground/other/unknown
         self._map_locked = False              # 手动选图(离线规划)后锁住, 不再跟随游戏地图
         self._library_mode = False
@@ -205,6 +212,7 @@ class MainWindow(FramelessWindow):
         self.map_view.setFocus()
         self._wire()
         self._apply_ui_prefs()
+        self._restore_window_geometry()
         self._sync_window_layout()
 
         self.poller = Poller(cfg, self.data_root, self)
@@ -336,6 +344,8 @@ class MainWindow(FramelessWindow):
         self.split = split
 
         self.map_view = MapView(self)
+        self._heatmap_layer = HeatmapLayer(self.map_view)
+        self._heatmap_layer.failed.connect(self._heatmap_load_status)
         split.addWidget(self.map_view)
 
         right = QWidget()
@@ -533,6 +543,23 @@ class MainWindow(FramelessWindow):
         if hasattr(self, "right_widget"):
             self._sync_window_layout()
 
+    def _restore_window_geometry(self) -> None:
+        saved = self.ui_prefs.window_geometry
+        if saved is None:
+            return
+        rect = QRect(*saved)
+        screen = (QApplication.screenAt(rect.center()) or QApplication.screenAt(rect.topLeft())
+                  or QApplication.primaryScreen())
+        area = screen.availableGeometry()
+        width = min(rect.width(), area.width())
+        height = min(rect.height(), area.height())
+        x = min(max(rect.x(), area.left()), area.right() - width + 1)
+        y = min(max(rect.y(), area.top()), area.bottom() - height + 1)
+        self.setScreen(screen)
+        self.setGeometry(x, y, width, height)
+        if self.ui_prefs.window_maximized:
+            self.setWindowState(Qt.WindowState.WindowMaximized)
+
     def set_window_layout(self, mode: str) -> None:
         if mode not in WINDOW_LAYOUTS or self.ui_prefs.window_layout == mode:
             return
@@ -671,21 +698,59 @@ class MainWindow(FramelessWindow):
         self.map_view.refresh_display()
         self.map_view.display_settings_changed.emit()
 
-    def set_activity_fill(self, ratio: float) -> None:
-        self.map_view.set_activity_fill(ratio)
-        self._try_activity_fit()
-        self.ui_prefs.activity_fill = self.map_view.activity_fill
-        self._save_ui_prefs()
+    def set_heatmap_option(self, key, value):
+        if key in HEATMAP_SWITCHES:
+            value = bool(value)
+        elif key in HEATMAP_CONTROLS:
+            value = max(0, min(HEATMAP_CONTROLS[key][1], int(value)))
+        else:
+            return
+        if value != getattr(self.ui_prefs, key):
+            setattr(self.ui_prefs, key, value)
+            self._save_ui_prefs()
+            self._refresh_heatmap()
+
+    def _set_heatmap_target(self, scene=None, info=None, *, offline=False, public_level=None):
+        meta = mapimg.read_meta(self.data_root, scene) if scene else {}
+        self._heatmap_target = (public_level or meta.get("public_level"), info,
+                                meta.get("public_image"), offline)
+        self._refresh_heatmap()
+
+    def _refresh_heatmap(self):
+        prefs = self.ui_prefs
+        enabled = prefs.heatmap_library if self._library_mode else prefs.heatmap_live
+        level, info, texture, offline = self._heatmap_target
+        asset, pack_status = self._heatmaps.lookup(level) if enabled else (None, None)
+        placement = heatmap_placement(asset, info, texture, offline=offline)
+        self._heatmap_layer.show_map(asset, placement, prefs.heatmap_opacity, prefs.heatmap_contrast,
+                                    prefs.heatmap_red, prefs.heatmap_blue)
+        if enabled and placement is None:
+            if pack_status is HeatmapPackStatus.MISSING:
+                self.heatmap_status = tr("未安装热力图数据包")
+            elif pack_status is HeatmapPackStatus.UNREADABLE:
+                self.heatmap_status = tr("热力图读取失败")
+            else:
+                self.heatmap_status = tr("当前地图暂无热力图")
+        elif not enabled:
+            self.heatmap_status = ""
+        self._refresh_heatmap_panels()
+
+    def _heatmap_load_status(self, failed):
+        self.heatmap_status = tr("热力图读取失败") if failed else ""
+        self._refresh_heatmap_panels()
+
+    def _refresh_heatmap_panels(self):
+        for key in ("map", "library"):
+            page = self.sidebar_pages.get(key)
+            owner = getattr(page, "editor", page)
+            panel = getattr(owner, "heatmap_panel", None)
+            if panel is not None:
+                panel.refresh()
 
     def _save_fixed_crop(self, enabled: bool) -> None:
         if self.ui_prefs.fixed_crop != enabled:
             self.ui_prefs.fixed_crop = enabled
             self._save_ui_prefs()
-
-    def set_activity_edge_pan(self, enabled: bool) -> None:
-        self.ui_prefs.activity_edge_pan = bool(enabled)
-        self.map_view.set_activity_edge_pan(self.ui_prefs.activity_edge_pan)
-        self._save_ui_prefs()
 
     def set_follow_zoom(self, multiplier: float) -> None:
         self.map_view.set_follow_zoom(multiplier)
@@ -732,7 +797,19 @@ class MainWindow(FramelessWindow):
 
     def _on_radio_messages(self, messages, info):
         if not self.battle.hud_closed:
-            self._radio_alerts.receive(messages, info, self._clock())
+            changed = False
+            for message in messages:
+                if not message.enemy and message.channel.casefold() in ("team", "squad"):
+                    changed |= self.roster.confirm_teammate(message.sender)
+            if changed:
+                self._roster_dirty = True
+                if not self._map_locked:
+                    self.map_view.resolve_teammate_deaths(self.roster.side_of, self._clock())
+                self._tickets.resolve_deaths(self.roster.side_of)
+                self._refresh_ticket_eta()
+            current = self._live_maps.current
+            level = current.public_level if current is not None and current.info == info else None
+            self._radio_alerts.receive(messages, info, self._clock(), public_level=level)
             self.map_view.viewport().update()
 
     def _on_chat_translated(self, generation: int, message, translated: str) -> None:
@@ -772,8 +849,6 @@ class MainWindow(FramelessWindow):
         self.map_view.settings.teammate_trails = self.ui_prefs.teammate_trails
         self.map_view.settings.teammate_deaths = self.ui_prefs.teammate_deaths
         self.map_view.settings.teammate_heading = self.ui_prefs.teammate_heading
-        self.map_view.set_activity_fill(self.ui_prefs.activity_fill)
-        self.map_view.set_activity_edge_pan(self.ui_prefs.activity_edge_pan)
         self.map_view.set_follow_zoom(self.ui_prefs.follow_zoom)
         self.map_view.set_fixed_crop(self.ui_prefs.fixed_crop)
         self.map_view.overlay.set_aircraft_tilt(self.ui_prefs.attitude_aircraft_tilt)
@@ -883,8 +958,6 @@ class MainWindow(FramelessWindow):
             hint = tr("固定裁切" if mv.fixed_crop_active() else "固定裁切 · 等待网格数据")
         elif mv.settings.follow_player:
             hint = tr("跟随玩家")
-        elif mv.activity_fit_enabled():
-            hint = tr("自动放大地图")
         else:
             hint = tr("手动视角")
         self.context_hint.setText(hint)
@@ -906,7 +979,9 @@ class MainWindow(FramelessWindow):
                 if key == "library":
                     from .map_library import MapLibrarySidebar
                     page = MapLibrarySidebar(self)
-                    page.editor.map_chosen.connect(self.choose_map)
+                    page.editor.map_chosen.connect(
+                        lambda scene, index, editor=page.editor:
+                        self.choose_map(scene, index, difficulty=editor.task_mode.currentData()))
                 elif key == "phone":
                     from .phone_panel import PhonePanel
                     page = PhonePanel(self)
@@ -1050,7 +1125,8 @@ class MainWindow(FramelessWindow):
         scene = mapimg.resolve_scene(self.data_root, scene)
         self._game_image = (img, scene)
         self._game_image_info = self._map_info
-        self._live_maps.set_image(img, scene, self._game_image_info)
+        public_level = mapimg.read_meta(self.data_root, scene).get("public_level") if scene else None
+        self._live_maps.set_image(img, scene, self._game_image_info, public_level)
         if scene is not None and scene != self._game_scene:
             self._on_scene(scene)
         if self._map_locked:
@@ -1063,11 +1139,12 @@ class MainWindow(FramelessWindow):
             self.map_view.set_air_map_active(False)
             self._load_desktop_image(img, self._game_image_info)
 
-    def _load_desktop_image(self, img, info=None):
+    def _load_desktop_image(self, img, info=None, public_level=None):
         self.map_view.set_scene_name(self._scene)
-        self.map_view.load_image(img, new_scene=self._display_image_scene != self._scene, map_info=info)
+        self.map_view.load_image(img, new_scene=self._display_image_scene != self._scene,
+                                 map_info=info, public_level=public_level)
         self._display_image_scene = self._scene
-        self._try_activity_fit()              # 对象可能比底图先到，不能只在对象回调里尝试
+        self._set_heatmap_target(self._scene, info, public_level=public_level)
         self._refresh_context()
 
     def _show_preferred_map(self):
@@ -1085,6 +1162,7 @@ class MainWindow(FramelessWindow):
                     self._desktop_live_map = None
                     self.map_view.set_air_map_active(mode == "air")
                     self.map_view.show_waiting_for_map(tr("等待本局所选地图 · 可在游戏内切图一次"))
+                    self._set_heatmap_target()
             elif self._desktop_live_map is None:
                 self.map_view.set_air_map_active(False)
             return None
@@ -1101,7 +1179,7 @@ class MainWindow(FramelessWindow):
                 return None
             self._desktop_live_map = target
             self.map_view.set_air_map_active(target.kind == "air")
-            self._load_desktop_image(target.image, target.info)
+            self._load_desktop_image(target.image, target.info, target.public_level)
             if switched:
                 self.map_view.restore_player_trail(target.player_trails.get("desktop"))
         return target
@@ -1124,13 +1202,6 @@ class MainWindow(FramelessWindow):
                 self.map_view.set_air_map_active(False)
                 self._load_desktop_image(image, self._game_image_info)
                 self._render_game_objects(self._game_objects if fresh else [])
-
-    def _try_activity_fit(self) -> None:
-        if self._map_locked or self._scene is None or self._display_image_scene != self._scene:
-            return
-        # 每个实时帧都可检查：仅出生点/占领区范围改变才实际调整，空帧和缓存不消耗等待。
-        if self.map_view.fit_activity_area():
-            self._fit_pending = False
 
     def _on_map_info(self, mi: MapInfo):
         self._map_info = mi
@@ -1158,6 +1229,7 @@ class MainWindow(FramelessWindow):
         self.map_view.set_attitude(att)
         if self.roster.set_self_vehicle(getattr(att, "vehicle", None)):
             self._roster_dirty = True
+
 
     def _remember_map_kind(self, objs, scene=None) -> None:
         """依据当前地图的可见跑道更新自动分类，手动分类始终优先。"""
@@ -1196,7 +1268,6 @@ class MainWindow(FramelessWindow):
                 self._remember_map_kind(objs)
                 self._remember_statics(objs)
             self._last_live_at = self._clock()
-            self._try_activity_fit()
             return
         # 没有实时帧: 上一帧先淡显保留一会儿(阵亡/部署界面常常几秒钟), 但**不能一直留着** ——
         # 几分钟前的敌人图标当实时情报用是误导。超过 STALE_HOLD_SEC 就只留缓存的静态要素。
@@ -1256,7 +1327,8 @@ class MainWindow(FramelessWindow):
         objs = list(objs or ())
         if (objs and self._live_maps.current is None and self._game_image is not None
                 and self._game_image_info == self._map_info and self._game_image[1] == self._game_scene):
-            self._live_maps.set_image(*self._game_image, self._game_image_info)
+            public_level = mapimg.read_meta(self.data_root, self._game_scene).get("public_level")
+            self._live_maps.set_image(*self._game_image, self._game_image_info, public_level)
         source = self._live_maps.current
         self._live_maps.observe(objs, checked, self._clock())
         self._game_objects = objs
@@ -1277,7 +1349,7 @@ class MainWindow(FramelessWindow):
                     source.task = candidate
                 self._apply_live_task()
             self._task_candidate = candidate
-        self._update_vehicle_kind(objs)           # 必须先判本人载具，再尝试自动放大
+        self._update_vehicle_kind(objs)           # 必须先判本人载具，再按类型刷新地图
         old_target = self._desktop_live_map
         target = self._show_preferred_map()
         display_objects = objs
@@ -1305,10 +1377,9 @@ class MainWindow(FramelessWindow):
             return (o.x is not None and not o.is_segment and not o.is_player
                     and o.type != "capture_zone" and o.icon != "capture_zone"
                     and not o.type.startswith("respawn_base"))
-        self._killcorr.feed_frame(
-            sum(1 for o in objs if _is_unit(o) and o.side == "friend"),
-            sum(1 for o in objs if _is_unit(o) and o.side == "enemy"),
-            now=self._clock())
+        if objs:
+            self._killcorr.feed_frame(
+                sum(1 for o in objs if _is_unit(o) and o.side == "friend"), now=self._clock())
         # 威胁告警①: 附近队友连续阵亡(友方单位图标在我警戒半径内消失)
         # frame_alive: 帧里还有别的对象(比如我自己)时, 友方列表空 = 真没了, 不是打嗝
         if source is not None and target is not source and not checked and objs:
@@ -1325,10 +1396,14 @@ class MainWindow(FramelessWindow):
 
     def _refresh_ticket_eta(self) -> None:
         seconds = None
-        if (self.ui_prefs.show_ticket_eta and self._ticket_battle_active and not self._map_locked
-                and not self._ticket_mission_finished
-                and self._ticket_scene is not None and self._ticket_scene == self._game_scene):
-            seconds = self._tickets.seconds_left(self._clock())
+        tracking = (self._ticket_battle_active and not self._ticket_mission_finished
+                    and self._ticket_scene is not None and self._ticket_scene == self._game_scene)
+        if tracking:
+            now = self._clock()
+            if self._game_objects_scene == self._game_scene and now - self._game_objects_at <= LIVE_FRAME_SEC:
+                self._tickets.update_population(estimate_population(self.roster, self._game_objects), now)
+            if self.ui_prefs.show_ticket_eta and not self._map_locked:
+                seconds = self._tickets.seconds_left(now)
         self.map_view.set_ticket_eta(seconds)
 
     def _on_mission_status(self, status: str) -> None:
@@ -1360,13 +1435,10 @@ class MainWindow(FramelessWindow):
             return
         if self.roster.absorb_events(evs):
             self._roster_dirty = True
-        # 击杀 ↔ 地图图标消失关联(敌我补强): 先记时间锚点, 击杀进队列延迟 ~1.2s 判定
-        # (文案到达时击杀后的地图帧还没攒够); 友军少了→受害者是友军, 没少→敌军。
+        # 每次阵亡只在收到这批文案时换算一次本地时间，后续文案不能移动它的观测窗口。
         now = self._clock()
         latest_time = max((float(e.time) for e in evs
                            if getattr(e, "time", None) and isfinite(float(e.time))), default=0.0)
-        if latest_time:
-            self._killcorr.anchor_hud(latest_time, now)
         track_deaths = self.map_view.settings.teammate_deaths and not self._map_locked
         streaks_enabled = self.ui_prefs.rampage_alerts
         streak_inputs: list[tuple[float, CombatEvent]] = []
@@ -1374,8 +1446,11 @@ class MainWindow(FramelessWindow):
             if ev is None:
                 continue
             timestamp = float(getattr(e, "time", 0.0) or 0.0)
-            if track_deaths and (name := ev.player_death_name):
-                self.map_view.queue_teammate_death(name, timestamp, now - (latest_time - timestamp))
+            if name := ev.player_death_name:
+                at = now - (latest_time - timestamp)
+                self._killcorr.record_death(name, timestamp, at)
+                if track_deaths:
+                    self.map_view.queue_teammate_death(name, timestamp, at)
             if ev.kind == "award" and ev.award_streak and streaks_enabled:
                 streak_inputs.append((timestamp, ev))
             if self._ticket_battle_active:
@@ -1385,12 +1460,11 @@ class MainWindow(FramelessWindow):
                     self._tickets.record_death(ev.subject, timestamp)
             if ev.kind != "kill" or not ev.is_pair:
                 continue
-            dk = (normalize_key(ev.actor), normalize_key(ev.victim), timestamp)
+            name_key = player_key if ev.is_player_pair else normalize_key
+            dk = (name_key(ev.actor), name_key(ev.victim), timestamp)
             if dk in self._corr_seen:
                 continue                        # 真机同一次击杀会发两条文案
             self._corr_seen.add(dk)
-            if ev.is_player_pair:
-                self._pending_kills.append((ev, timestamp, 0))
             if streaks_enabled:
                 streak_inputs.append((timestamp, ev))
         if track_deaths:
@@ -1406,8 +1480,8 @@ class MainWindow(FramelessWindow):
                 notice = self._rampage.feed_kill(ev.actor, ev.actor_vehicle, ev.victim, timestamp)
             if notice:
                 self._threat_alert(notice)
-        if self._pending_kills:
-            QTimer.singleShot(1200, self._flush_kill_judgments)
+        if self._killcorr.has_pending and not self._killcorr_timer.isActive():
+            self._killcorr_timer.start()
         items, rings = build_feed(evs, self.roster, self.map_view.settings, seen=self._feed_seen)
         if len(self._feed_seen) > 1000:
             self._feed_seen = set(sorted(self._feed_seen)[-500:])
@@ -1426,34 +1500,21 @@ class MainWindow(FramelessWindow):
         self._update_badges()                   # 面板折着也要能看见"又来了几条"
 
     def _flush_kill_judgments(self) -> None:
-        """延迟判定队列: 等击杀后的地图帧到位再做关联, 判出的阵营钉进 roster(图染色优先)。
-
-        证据不足(None)时最多重试 2 次(地图帧可能滞后); 试完仍不足就放弃 —— 宁可不钉也不错钉。
-        """
-        if not self._pending_kills:
-            return
+        """等地图帧到齐后，补充能对应到具体受害者的友军阵亡线索。"""
         now = self._clock()
-        pending, self._pending_kills = self._pending_kills, []
-        retry = False
-        for ev, t, attempts in pending:
-            side = self._killcorr.judge_kill(t, now=now)
-            if side == "friend":                            # 友军图标 −1: 受害者是友军
-                self.roster.pin_camp(ev.victim, 1)
-                self.roster.pin_camp(ev.actor, -1)
-                self._roster_dirty = True
-            elif side == "enemy":                           # 友军没少: 受害者是敌军
-                self.roster.pin_camp(ev.victim, -1)
-                self.roster.pin_camp(ev.actor, 1)
-                self._roster_dirty = True
-            elif attempts < 2:
-                self._pending_kills.append((ev, t, attempts + 1))
-                retry = True
-        if not self._map_locked:
-            self.map_view.resolve_teammate_deaths(self.roster.side_of, now)
-        self._tickets.resolve_deaths(self.roster.side_of)
-        self._refresh_ticket_eta()
-        if retry:
-            QTimer.singleShot(1200, self._flush_kill_judgments)
+        victims = self._killcorr.friendly_deaths(
+            lambda name: self.roster.side_of(name, confirmed_only=True), now=now)
+        changed = False
+        for victim in victims:
+            changed |= self.roster.pin_camp(victim, 1)
+        if changed:
+            self._roster_dirty = True
+            if not self._map_locked:
+                self.map_view.resolve_teammate_deaths(self.roster.side_of, now)
+            self._tickets.resolve_deaths(self.roster.side_of)
+            self._refresh_ticket_eta()
+        if self._killcorr.has_pending:
+            self._killcorr_timer.start()
 
     def _on_state(self, st):
         if not st or not st.get("valid"):
@@ -1487,7 +1548,7 @@ class MainWindow(FramelessWindow):
         self.roster = Roster(my_nick=self.cfg.identity.my_nick)
         # 击杀↔图标关联也随之一并清空(本局内存, 不跨局)
         self._killcorr.reset()
-        self._pending_kills.clear()
+        self._killcorr_timer.stop()
         self._corr_seen.clear()
         # 威胁告警同理: 死亡帧史/连杀史/冷却全部归零(本局内存, 不跨局)
         self._nearby.reset()
@@ -1550,14 +1611,14 @@ class MainWindow(FramelessWindow):
         self._scene = scene
         self._display_image_scene = None
         self._cache_display_scene = None
+        self._set_heatmap_target()
         self.map_view.set_scene_name(scene)
         self.map_view.clear_map_grid()
         # 换图: 清空轨迹与事件标记(视为全新对局/重连)
         self.map_view.on_reconnect()
         self._nearby.reset()
-        # 换图后清除旧活动区，等新地图对象到达后按当前模式定位。
+        # 换图后清除旧视角锁定，等新地图对象到达后按当前模式定位。
         self.map_view.reset_fit_lock()
-        self._fit_pending = True
         # 换图后若是**部署/阵亡界面**(/map_obj 返回 0 字节), 也要先把这张图缓存的
         # 占领区与出生点画出来，使缺少实时数据时仍有地图要素。
         if scene is not None:
@@ -1671,7 +1732,7 @@ class MainWindow(FramelessWindow):
         self.map_view.on_reconnect()
         return True
 
-    def choose_map(self, scene: str, layout_index: int = 0) -> None:
+    def choose_map(self, scene: str, layout_index: int = 0, *, difficulty=None) -> None:
         """手动选一张图来规划: 用缓存底图(没有就给网格画布), 载入它的方案, 并**锁住**不跟随游戏。"""
         from PySide6.QtGui import QImage
         from ..agent import mapimg
@@ -1696,23 +1757,30 @@ class MainWindow(FramelessWindow):
         self._schemes = markers_store.load_schemes(self.data_root, scene)
         self.map_view.clear_objects()      # 离线规划图不显示游戏实时对象(与"空帧"区分, 见 clear_objects)
         self._set_planning_view(True)
+        self._set_heatmap_target(scene if not note else None, offline=True)
         self.statusBar().showMessage(
             tr('离线规划：{0}{1}', map_name(scene), note), 3000)
-        self.show_public_layout(layout_index)
+        self.show_public_layout(layout_index, difficulty=difficulty)
         self.sidebar_pages["library"].editor.select_displayed_task()
 
-    def show_public_layout(self, index: int) -> None:
+    def show_public_layout(self, index: int, *, difficulty=None, spawn_only=False) -> None:
         """公开简报布局仅用于离线规划，阵营按任务中的两方显示。"""
         if not self._map_locked:
             return
-        layouts = mapimg.read_meta(self.data_root, self._scene).get("public_layouts", [])
+        meta = mapimg.read_meta(self.data_root, self._scene)
+        layouts = meta.get("public_layouts", [])
+        mode = difficulty if difficulty in SPAWN_MODES else "realistic"
+        layout = layouts[index] if 0 <= index < len(layouts) else None
+        areas = layout_areas(meta.get("public_image"), layout, mode) if layout else ()
+        self.map_view.set_spawn_areas(areas, layout.get("crop_bounds") if layout else None)
+        if spawn_only:
+            return
         self.map_view.set_task_crop(None)
-        if not 0 <= index < len(layouts):
+        if layout is None:
             self.map_view.clear_objects()
             self._set_task_scope(None)
             return
         from ..agent.mapobj import parse_map_objects
-        layout = layouts[index]
         self.map_view.set_task_crop(layout.get("crop_bounds"))
         self._set_task_scope(task_layout.prepare(layouts)[index])
         self.map_view.clear_objects()
@@ -1761,6 +1829,10 @@ class MainWindow(FramelessWindow):
         page = "library" if on else "live"
         if self._sidebar_page != page:
             self._show_sidebar(page)
+        if not on and self._heatmap_target[3]:
+            self._set_heatmap_target()
+        else:
+            self._refresh_heatmap()
         self._sync_right_visibility()
 
     @mapimg.synchronized
@@ -1791,9 +1863,8 @@ class MainWindow(FramelessWindow):
         self._tickets.reset()
         self._ticket_scene = None
         self.map_view.set_ticket_eta(None)
-        # 新局恢复临时暂停的自动放大，并保留已选的跟随玩家模式。
+        # 新局清除上一局的视角锁定，并保留已选的跟随玩家模式。
         self.map_view.reset_fit_lock()
-        self._fit_pending = True
         self._live_maps = LiveMaps()
         self._desktop_live_map = None
         self._game_objects = []
@@ -1839,8 +1910,8 @@ class MainWindow(FramelessWindow):
     # ---------------- Scheme ops ----------------
     def _live_task_catalog(self):
         if self._task_catalog_scene != self._game_scene:
-            layouts = mapimg.read_meta(self.data_root, self._game_scene).get("public_layouts", [])
-            self._task_catalog = task_layout.prepare(layouts)
+            meta = mapimg.read_meta(self.data_root, self._game_scene)
+            self._task_catalog = task_layout.prepare(meta.get("public_layouts", []), meta.get("public_image"))
             self._task_catalog_scene = self._game_scene
         return self._task_catalog
 
@@ -1853,7 +1924,7 @@ class MainWindow(FramelessWindow):
             self._live_maps.current.task = self._game_task
             if self._scene != self._game_scene:
                 return
-        if not self._map_locked and self._task != self._game_task and not self._keep_active_plan():
+        if not self._map_locked and self._task is not self._game_task and not self._keep_active_plan():
             self._set_task_scope(self._game_task)
 
     def _choose_live_task(self):
@@ -1893,11 +1964,14 @@ class MainWindow(FramelessWindow):
         body.addWidget(buttons)
         ok = dialog.exec() == QDialog.DialogCode.Accepted
         choice = choices.currentData()
+        mode = mode_combo.currentData()
         dialog.deleteLater()
         if ok and not self._map_locked and context == (self._game_scene, self.battle.battle_id):
             self._game_task = tasks.get(choice)
+            if self._game_task and mode in SPAWN_MODES:
+                self._game_task = replace(self._game_task, spawn_areas=self._game_task.spawn_by_mode.get(mode, ()))
             self._task_candidate = None
-            self._set_task_scope(self._game_task)
+            self._apply_live_task()
 
     def _visible_schemes(self):
         ids = self._task.ids if self._task else set()
@@ -1913,6 +1987,8 @@ class MainWindow(FramelessWindow):
 
     def _set_task_scope(self, task):
         self._task = task
+        if not self._map_locked:
+            self.map_view.set_spawn_areas(task.spawn_areas if task else (), task.spawn_bounds if task else None)
         self._current = self._default_scheme()
         self.map_view.set_scheme(self._current)
         self._refresh_scheme_list()
@@ -2368,9 +2444,7 @@ class MainWindow(FramelessWindow):
             e.ignore()
             QTimer.singleShot(400, self.close)
             return
-        if self._roster_width_timer.isActive():
-            self._roster_width_timer.stop()
-            self._save_ui_prefs()
+        self._roster_width_timer.stop()
         self._startup_library_timer.stop()
         self._library_timer.stop()
         self._library_cancel.set()
@@ -2389,4 +2463,10 @@ class MainWindow(FramelessWindow):
             return
         if self._combat_overlay is not None:
             self._combat_overlay.close()
+        maximized = self.isMaximized()
+        geometry = self.normalGeometry() if maximized or self.isMinimized() else self.geometry()
+        if geometry.isValid():
+            self.ui_prefs.window_geometry = geometry.getRect()
+            self.ui_prefs.window_maximized = maximized
+        self._save_ui_prefs()
         super().closeEvent(e)

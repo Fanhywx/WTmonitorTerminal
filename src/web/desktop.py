@@ -52,6 +52,7 @@ class PhoneMirror(QObject):
         self._selected_map = None
         self._painted_objects = None
         self._painted_settings = None
+        self._painted_follow_zoom = None
         self._battle_maps = None
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -110,6 +111,7 @@ class PhoneMirror(QObject):
             self._map_view.close()
             self._map_view.deleteLater()
             self._map_view = self._selected_map = self._painted_objects = self._painted_settings = None
+            self._painted_follow_zoom = None
             self._battle_maps = None
         self.changed.emit()
 
@@ -178,7 +180,7 @@ class PhoneMirror(QObject):
             self._painted_objects = None
             view.on_reconnect()
             view.set_scene_name(target.scene)
-            view.load_image(target.image, new_scene=True, map_info=target.info)
+            view.load_image(target.image, new_scene=True, map_info=target.info, public_level=target.public_level)
             view.user_adjusted_view()
             view.fit_whole_map()
             view.restore_player_trail(target.player_trails.get("phone"))
@@ -186,14 +188,24 @@ class PhoneMirror(QObject):
             task_ids = target.task.ids if target.task else set()
             scheme = next((item for item in schemes if task_ids.intersection(item.task_ids)), None)
             view.set_scheme(scheme or next((item for item in schemes if not item.task_ids), None))
+        task = target.task
+        view.set_spawn_areas(task.spawn_areas if task else (), task.spawn_bounds if task else None)
 
-        settings = replace(desktop.settings, follow_player=False)
+        # The independent preview mirrors the desktop display mode, including
+        # Follow Player and its zoom. Settings are copied, never assigned back.
+        settings = replace(desktop.settings)
         options_changed = settings != self._painted_settings
+        zoom_changed = desktop.follow_zoom != self._painted_follow_zoom
         if options_changed:
             self._painted_settings = settings
             view.settings = settings
+        if zoom_changed:
+            self._painted_follow_zoom = desktop.follow_zoom
+            view.set_follow_zoom(desktop.follow_zoom)
         view.set_fixed_crop(desktop.fixed_crop)
         view.set_map_info(target.info)
+        if changed or options_changed:
+            view.set_follow_player(settings.follow_player)
         view.set_aircraft_active(window._veh_kind == "air")
         view.set_overlay_items(desktop.overlay_items())
         view.overlay.set_aircraft_tilt(desktop.overlay.aircraft_tilt)
