@@ -1728,6 +1728,9 @@ class MainWindow(FramelessWindow):
             self.reconnect_button.set_busy(False)
             self.statusBar().showMessage(tr("重连失败，请重启程序"), 5000)
             return
+        # 旧线程已经退出并让位给新线程: 清掉标记, 否则下一次点"刷新"会被
+        # reconnect_now 开头的 `_retiring_poller is not None` 直接挡回来 —— 按钮只能用一次。
+        self._retiring_poller = None
         self.reconnect_button.set_busy(False)
         self._refresh_context()
         if self._online:

@@ -698,6 +698,12 @@ class MapView(QGraphicsView):
         if not online:
             self._record_flight_position(None)
             self.clear_fire_control_guides()
+            # 断线后 TAS/高度都停在最后一帧, 倒计时会像还在走: 直接清掉时间行
+            self._clear_bomb_countdown()
+
+    def _clear_bomb_countdown(self) -> None:
+        for item in self._bomb_items:
+            item.set_time("")
 
     def _ratio_to_radius(self, ratio: float) -> float:
         """比例(占可视区边长) → 归一化半径。还没 fit 过就按整张图算。"""
@@ -1384,6 +1390,7 @@ class MapView(QGraphicsView):
         self._objs_stale = bool(stale)
         if stale:
             self.clear_fire_control_guides()
+            self._clear_bomb_countdown()
         animate_zones = not stale and not self._public_layout and bool(self._zone_sweeps)
         for item, _, _ in self._zone_sweeps:
             item.setVisible(animate_zones)
@@ -1870,11 +1877,22 @@ class MapView(QGraphicsView):
         return self._ccrp_turn_hint
 
     def _metres_per_pixel(self) -> tuple[float, float] | None:
-        """地图 1 像素等于多少米（x、y 各一个系数）。"""
+        """地图 1 像素等于多少米（x、y 各一个系数）。
+
+        格子不一定是正方形：x 用 grid_steps[0]、y 用 grid_steps[1] 各自换算。
+        以前两个轴都拿 grid_steps[0]/step[x]，grid_steps[1] 更大的地图上纵向距离会被低估。
+        """
         grid = self._fixed_grid
-        if grid is not None and grid.metres > 0 and grid.step[0] > 1e-9 and grid.step[1] > 1e-9:
-            return grid.metres / grid.step[0], grid.metres / grid.step[1]
         info = self._radio_info
+        steps = getattr(info, "grid_steps", None)
+        if (grid is not None and steps and len(steps) >= 2
+                and steps[0] > 1e-9 and steps[1] > 1e-9
+                and grid.step[0] > 1e-9 and grid.step[1] > 1e-9):
+            return steps[0] / grid.step[0], steps[1] / grid.step[1]
+        if (grid is not None and grid.metres > 0
+                and grid.step[0] > 1e-9 and grid.step[1] > 1e-9):
+            # 老数据没有 grid_steps: 退回"两格同尺寸", 但至少贴着裁剪网格, 不用整图尺寸
+            return grid.metres / grid.step[0], grid.metres / grid.step[1]
         size = getattr(info, "grid_size", None)
         if size and size[0] > 0 and size[1] > 0 and self._img_w > 0 and self._img_h > 0:
             return size[0] / self._img_w, size[1] / self._img_h
@@ -1904,7 +1922,7 @@ class MapView(QGraphicsView):
         """
         delta = self._flight_delta
         if delta is not None:
-            dx, dy = delta[0] * self._img_w, delta[1] * self._img_h
+            dx, dy = self._metre_vector(delta[0] * self._img_w, delta[1] * self._img_h)
             if abs(dx) > 1e-9 or abs(dy) > 1e-9:
                 heading = math.degrees(math.atan2(dx, -dy)) % 360.0
                 self._heading_cache = (heading, monotonic())
@@ -1918,12 +1936,20 @@ class MapView(QGraphicsView):
             return float(att.heading) % 360.0
         obj = self._player_obj
         if obj is not None and (obj.dx or obj.dy):
-            return math.degrees(math.atan2(obj.dx, -obj.dy)) % 360.0
+            dx, dy = self._metre_vector(obj.dx * self._img_w, obj.dy * self._img_h)
+            return math.degrees(math.atan2(dx, -dy)) % 360.0
         return None
 
+    def _metre_vector(self, dx: float, dy: float) -> tuple[float, float]:
+        """像素位移 → 地图米。格子不是正方形时, 角度必须按真实长宽比算。"""
+        scale = self._metres_per_pixel()
+        if scale is None:
+            return dx, dy
+        return dx * scale[0], dy * scale[1]
+
     def _bearing_deg(self, player: MapObj, x: float, y: float) -> float:
-        dx = (x - player.x) * self._img_w
-        dy = (y - player.y) * self._img_h
+        dx, dy = self._metre_vector((x - player.x) * self._img_w,
+                                   (y - player.y) * self._img_h)
         return math.degrees(math.atan2(dx, -dy)) % 360.0
 
     @staticmethod
@@ -1977,7 +2003,10 @@ class MapView(QGraphicsView):
             if approach is not None:
                 color = "#63e4ef"
             else:
-                aligned = movement is not None and course_aligned(movement, position, target)
+                aligned = movement is not None and course_aligned(
+                    self._metre_vector(*movement),
+                    self._metre_vector(*position),
+                    self._metre_vector(*target))
                 color = "#63e68a" if aligned else "#ff9898"
             pen = QPen(QColor(color), 1.5)
             pen.setCosmetic(True)
@@ -2147,7 +2176,10 @@ class MapView(QGraphicsView):
             if self._flight_delta is not None:
                 dx, dy = self._flight_delta
                 movement = (dx * width, dy * height)
-            aligned = movement is not None and course_aligned(movement, position, target)
+            aligned = movement is not None and course_aligned(
+                self._metre_vector(*movement),
+                self._metre_vector(*position),
+                self._metre_vector(*target))
             color = "#63e68a" if aligned else "#ffd23f"
             if position != target:
                 pen = QPen(QColor(color), 1.5)

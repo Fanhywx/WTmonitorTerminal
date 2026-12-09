@@ -427,6 +427,12 @@ class Poller(QThread):
                             seen_event_ids = set(sorted(seen_event_ids)[-400:])
                     except Exception:
                         pass
+                    # 先把这批战报送出去, 再让后面的停止检查决定是否 break:
+                    # 刷新时 stop() 可能正好落在两次 await 之间, 此时游标已经前移,
+                    # 若在 emit 之前 break, 这几条就永远拉不回来了(新线程从游标之后开始)。
+                    if new:
+                        self.hud_events_changed.emit(new)
+                        new = []      # 不能 clear(): 队列里的信号还拿着同一个 list
 
                 # /mission.json 低频(用上面缓存的 map_info 判场景, 不再重复请求)
                 if self._stop.is_set():
@@ -455,9 +461,6 @@ class Poller(QThread):
                             # 几何伪名不能覆盖已经识别出的人工命名地图。
                     except Exception:
                         pass
-
-                if new:
-                    self.hud_events_changed.emit(new)
 
                 if chat_revision != self.chat_revision:
                     chat_revision = self.chat_revision
