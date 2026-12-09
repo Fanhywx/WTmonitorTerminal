@@ -47,7 +47,8 @@ def main() -> int:
     mv.resize(620, 620)
 
     info = MapInfo(valid=True, grid_zero=(0.0, 0.0), grid_size=(100000.0, 100000.0),
-                   grid_steps=(100000.0, 100000.0))
+                   grid_steps=(100000.0, 100000.0),
+                   map_min=(-50000.0, -50000.0), map_max=(50000.0, 50000.0))
     img = QImage(512, 512, QImage.Format_RGB32)
     img.fill(QColor("#33475b"))
     mv.load_image(img, new_scene=True, map_info=info)

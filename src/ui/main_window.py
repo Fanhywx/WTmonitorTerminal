@@ -229,6 +229,7 @@ class MainWindow(FramelessWindow):
         self._retiring_poller: Poller | None = None    # 刷新时正在退出的旧轮询线程
         self._reconnect_deadline = 0.0
         self._reconnect_busy_until = 0.0
+        self._reconnect_overdue = False                 # 旧线程超时未退, 已经宽限过一轮
         self._reconnect_timer = QTimer(self)
         self._reconnect_timer.setInterval(60)
         self._reconnect_timer.timeout.connect(self._poll_reconnect)
@@ -1690,7 +1691,9 @@ class MainWindow(FramelessWindow):
         "重新拉一遍数据"。重连间隔小于对局去抖窗口, 在线刷新不会清空本局识别。
         """
         if self._retiring_poller is not None:
+            self.statusBar().showMessage(tr("正在等待旧轮询线程退出…"), 2000)
             return                                  # 上一次刷新还没收尾
+        self._reconnect_overdue = False
         self._retiring_poller = self.poller
         now = time.monotonic()
         self._reconnect_deadline = now + _RECONNECT_WAIT
@@ -1713,11 +1716,29 @@ class MainWindow(FramelessWindow):
         # 线程退得很快, 但让转子至少转满 MIN_BUSY: 一闪而过的按钮等于没有反馈
         if now < self._reconnect_busy_until:
             return
-        if old.isRunning() and now < self._reconnect_deadline:
+        if old.isRunning():
+            if now < self._reconnect_deadline:
+                return
+            # 超时也不能并发起第二个轮询线程: 旧线程还在跑, 两者会同时往 UI 发数据,
+            # 而且新线程一接管, 旧线程的引用就丢了(closeEvent 再也等不到它)。
+            # 先宽限一轮; 仍不退就报失败并**保留** _retiring_poller, 让关闭时还能收尾。
+            if not self._reconnect_overdue:
+                self._reconnect_overdue = True
+                self._reconnect_deadline = now + _RECONNECT_WAIT
+                self.statusBar().showMessage(tr("正在等待旧轮询线程退出…"), 2000)
+                log.warning("旧轮询线程 %.1f 秒未退出, 再等一轮", _RECONNECT_WAIT)
+                return
+            self._reconnect_timer.stop()
+            self.reconnect_button.set_busy(False)
+            self.statusBar().showMessage(tr("重连失败，请重启程序"), 8000)
+            log.error("旧轮询线程超过 %.1f 秒未退出, 放弃本次刷新", _RECONNECT_WAIT * 2)
             return
         self._reconnect_timer.stop()
         if not old.wait(0):
-            log.warning("旧轮询线程未在 %.1f 秒内退出, 先起新线程", _RECONNECT_WAIT)
+            # 理论到不了这里; 真到了同样不能并发, 直接报失败
+            self.reconnect_button.set_busy(False)
+            self.statusBar().showMessage(tr("重连失败，请重启程序"), 8000)
+            return
         try:
             # 在线刷新: 接管旧线程游标, 本局历史不再重播一遍
             # 离线刷新: 不接, 让新线程重读最近的 HUD 历史, 当作断线期间的补数据
@@ -1731,6 +1752,7 @@ class MainWindow(FramelessWindow):
         # 旧线程已经退出并让位给新线程: 清掉标记, 否则下一次点"刷新"会被
         # reconnect_now 开头的 `_retiring_poller is not None` 直接挡回来 —— 按钮只能用一次。
         self._retiring_poller = None
+        self._reconnect_overdue = False
         self.reconnect_button.set_busy(False)
         self._refresh_context()
         if self._online:

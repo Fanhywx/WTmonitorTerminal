@@ -1889,9 +1889,27 @@ class MapView(QGraphicsView):
                 and steps[0] > 1e-9 and steps[1] > 1e-9
                 and grid.step[0] > 1e-9 and grid.step[1] > 1e-9):
             return steps[0] / grid.step[0], steps[1] / grid.step[1]
+        # 备用比例必须用"底图覆盖的世界范围"除底图像素, 不能用 grid_size:
+        # grid_size 是有效战区(网格框)大小, 比底图小得多 —— 100 km 底图上 20 km 的
+        # 战区会把 10 km 间距算成 2 km。map_min/map_max 才是底图的世界范围。
+        geometry = map_geometry(info)
+        if geometry is None and info is not None and getattr(info, "valid", False):
+            # 有些地图的 map_max.y 比 map_min.y 小(屏幕 Y 轴向下), map_geometry()
+            # 要求 height > 0 会判成 None, 这里按绝对值再算一次。
+            min_x, min_y = info.map_min
+            max_x, max_y = info.map_max
+            width, height = abs(max_x - min_x), abs(max_y - min_y)
+            if width > 0 and height > 0:
+                geometry = (min(min_x, max_x), min(min_y, max_y), width, height)
+        if geometry is not None and self._img_w > 0 and self._img_h > 0:
+            # 防御: 有些离线数据只填了 grid_size, map_min/map_max 还留着默认的
+            # ±2048, 底图范围会比有效战区还小 —— 这种"边界"不可信, 继续往下退。
+            size = getattr(info, "grid_size", (0.0, 0.0))
+            if geometry[2] + 1e-6 >= size[0] and geometry[3] + 1e-6 >= size[1]:
+                return geometry[2] / self._img_w, geometry[3] / self._img_h
         if (grid is not None and grid.metres > 0
                 and grid.step[0] > 1e-9 and grid.step[1] > 1e-9):
-            # 老数据没有 grid_steps: 退回"两格同尺寸", 但至少贴着裁剪网格, 不用整图尺寸
+            # 老数据没有 map_min/map_max: 退回"两格同尺寸", 但至少贴着裁剪网格
             return grid.metres / grid.step[0], grid.metres / grid.step[1]
         size = getattr(info, "grid_size", None)
         if size and size[0] > 0 and size[1] > 0 and self._img_w > 0 and self._img_h > 0:

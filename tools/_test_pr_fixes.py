@@ -63,6 +63,14 @@ class _OldPoller:
         return True
 
 
+class _StuckPoller:
+    def isRunning(self):
+        return True
+
+    def wait(self, ms=None):
+        return False
+
+
 def test_reconnect_twice() -> None:
     fake = types.SimpleNamespace()
     old = _OldPoller()
@@ -81,6 +89,76 @@ def test_reconnect_twice() -> None:
     assert fake.created == [old], fake.created                        # 旧线程被交接
     assert fake._retiring_poller is None, "重建后没清 _retiring_poller，第二次点刷新会被挡住"
     print("test_reconnect_twice OK")
+
+
+def test_reconnect_timeout_keeps_old_thread() -> None:
+    """旧线程卡住时绝不能起第二个轮询线程, 失败后还要留着引用给 closeEvent。"""
+    fake = types.SimpleNamespace()
+    old = _StuckPoller()
+    fake._retiring_poller = old
+    fake._reconnect_busy_until = 0.0
+    fake._reconnect_deadline = 0.0
+    fake._reconnect_overdue = False
+    fake._reconnect_timer = _Timer()
+    fake._reconnect_timer.start()
+    fake._online = True
+    fake.reconnect_button = _Button()
+    fake.created = []
+    fake._create_poller = lambda prev=None: fake.created.append(prev)
+    fake._refresh_context = lambda: None
+    fake.statusBar = lambda: _Bar()
+
+    MainWindow._poll_reconnect(fake)
+    assert fake.created == [], "旧线程还在跑, 却起了第二个轮询线程"
+    assert fake._reconnect_overdue is True
+    assert fake._retiring_poller is old
+
+    fake._reconnect_deadline = 0.0          # 宽限一轮后还是超时
+    MainWindow._poll_reconnect(fake)
+    assert fake.created == [], "超时后仍然起了新线程"
+    assert fake._retiring_poller is old, "失败后把旧线程引用丢了, 关闭时等不到它"
+    assert fake.reconnect_button.busy and fake.reconnect_button.busy[-1] is False
+    assert fake._reconnect_timer.running is False
+    print("test_reconnect_timeout_keeps_old_thread OK")
+
+
+def test_fallback_uses_map_extent_not_grid_size() -> None:
+    """备用比例要用底图覆盖范围(map_min/map_max), 不是有效战区 grid_size。"""
+    app = QApplication.instance() or QApplication(sys.argv)
+    mv = MapView(FakeWin())
+    mv.resize(620, 620)
+    # 100 km 底图, 有效战区只有 20 km; 老代码拿 20 km ÷ 底图像素
+    info = MapInfo(valid=True, grid_zero=(-10000.0, 10000.0), grid_size=(20000.0, 20000.0),
+                   grid_steps=(2000.0, 2000.0),
+                   map_min=(-50000.0, 50000.0), map_max=(50000.0, -50000.0))
+    mv._radio_info = info
+    mv._fixed_grid.step = (0.0, 0.0)        # 没有网格标定 → 走备用比例
+    mv._img_w = mv._img_h = 1000
+    scale = mv._metres_per_pixel()
+    assert scale is not None
+    mx, my = scale
+    assert abs(mx - 100.0) < 1e-6, f"x 比例 {mx}（旧算法 20000/1000=20 m/px）"
+    assert abs(my - 100.0) < 1e-6, f"y 比例 {my}"
+    player = MapObj(type="aircraft", icon="player", color="yellow", x=0.10, y=0.50)
+    distance = mv._distance_m(player, 0.20, 0.50)   # 100 px
+    assert distance is not None and abs(distance - 10000.0) < 1e-6, f"距离 {distance}"
+    assert mv._format_distance(distance) == "10.0 km", mv._format_distance(distance)
+    print("test_fallback_uses_map_extent_not_grid_size OK", (mx, my), mv._format_distance(distance))
+
+
+def test_bogus_map_extent_ignored() -> None:
+    """map_min/max 还是默认 ±2048(比 grid_size 小)时, 不能拿它当底图范围。"""
+    app = QApplication.instance() or QApplication(sys.argv)
+    mv = MapView(FakeWin())
+    mv.resize(620, 620)
+    info = MapInfo(valid=True, grid_zero=(0.0, 0.0), grid_size=(100000.0, 100000.0),
+                   grid_steps=(1000.0, 1000.0))          # map_min/max 留默认 ±2048
+    mv._radio_info = info
+    mv._fixed_grid.step = (0.0, 0.0)
+    mv._img_w = mv._img_h = 1000
+    scale = mv._metres_per_pixel()
+    assert scale == (100.0, 100.0), scale                    # 用 grid_size 兜底, 不是 4096/1000
+    print("test_bogus_map_extent_ignored OK", scale)
 
 
 def test_offline_clears_countdown() -> None:
@@ -140,6 +218,9 @@ def test_bearing_uses_grid_aspect() -> None:
 
 if __name__ == "__main__":
     test_reconnect_twice()
+    test_reconnect_timeout_keeps_old_thread()
+    test_fallback_uses_map_extent_not_grid_size()
+    test_bogus_map_extent_ignored()
     test_offline_clears_countdown()
     test_non_square_grid_y_scale()
     test_bearing_uses_grid_aspect()

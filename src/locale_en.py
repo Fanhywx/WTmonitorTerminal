@@ -152,6 +152,7 @@ MESSAGES = {
     "正在刷新战况数据…": "Refreshing battle data…",
     "正在重新连接战雷战术接口(localhost:8111)…": "Reconnecting to War Thunder's interface (localhost:8111)…",
     "战况数据已刷新": "Battle data refreshed",
+    "正在等待旧轮询线程退出…": "Waiting for the old polling thread to exit…",
     "重连失败，请重启程序": "Reconnect failed. Restart the program.",
     "读取地图库失败，已保留来源，下次刷新重试": "Could not read the map library. Source files were kept. Refresh to retry.",
     "部分底图读取失败，可刷新地图库重试": "Some map images failed to load. Refresh the library to retry.",
