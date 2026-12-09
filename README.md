@@ -87,6 +87,8 @@ WTMonitorTerminal 的自有源码采用 [PolyForm Noncommercial License 1.0.0](L
 
 WTMonitorTerminal 由 Fish-Fy 开发和维护。感谢 [OpenAI Codex](https://github.com/codex) 协助功能实现、问题排查和测试。
 
+感谢 **Maxim Zhuchkov（@maxsupermanhd）** 开发 WT-Heatmaps 并提供历史热力图。图像 © 2026 Flexcoral，转换为无损 WebP 后按 CC BY-NC-SA 4.0 分发。[作者](https://github.com/maxsupermanhd) · [WT-Heatmaps 项目](https://github.com/maxsupermanhd/wt-heatmaps) · [原始数据](https://thunder.nanachi.party/about#renders) · [许可条款](https://creativecommons.org/licenses/by-nc-sa/4.0/)
+
 ## English
 
 WTMonitorTerminal is a Windows desktop tactical panel for War Thunder. It brings together map data, kill notifications, and flight instrument readings from the game's local interface at `127.0.0.1:8111`. You can place markers on the map and view the panel in a phone browser.
@@ -173,3 +175,5 @@ Keep the `licenses` directory, which contains the licenses for the third-party c
 ### Acknowledgments
 
 WTMonitorTerminal is developed and maintained by Fish-Fy, with help from [OpenAI Codex](https://github.com/codex) on feature implementation, debugging, and testing.
+
+Thanks to **Maxim Zhuchkov (@maxsupermanhd)** for creating WT-Heatmaps and providing the historical heatmaps. The images are © 2026 Flexcoral and are distributed as lossless WebP under CC BY-NC-SA 4.0. [Author](https://github.com/maxsupermanhd) · [WT-Heatmaps project](https://github.com/maxsupermanhd/wt-heatmaps) · [Original renders](https://thunder.nanachi.party/about#renders) · [License](https://creativecommons.org/licenses/by-nc-sa/4.0/)
