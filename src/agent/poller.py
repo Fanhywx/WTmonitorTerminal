@@ -144,6 +144,18 @@ class Poller(QThread):
         self._port = detect_port(cfg.config_blk_path, cfg.port)
         self.chat_enabled = False
         self.chat_revision = 0
+        # 增量游标: 刷新重连时由新线程接管旧线程的值, 免得本局历史被重播一遍
+        self.resume_evt_id = 0
+        self.resume_dmg_id = 0
+        self.resume_chat_cursor = 0
+        self._inherit_cursors = False
+
+    def adopt_cursors(self, prev: "Poller") -> None:
+        """接管上一个轮询线程的增量游标。只在线刷新用: 旧线程已经把这批事件发过 UI 了。"""
+        self.resume_evt_id = int(getattr(prev, "resume_evt_id", 0) or 0)
+        self.resume_dmg_id = int(getattr(prev, "resume_dmg_id", 0) or 0)
+        self.resume_chat_cursor = int(getattr(prev, "resume_chat_cursor", 0) or 0)
+        self._inherit_cursors = True
 
     def set_chat_enabled(self, enabled: bool) -> None:
         self.chat_enabled = bool(enabled)
@@ -180,12 +192,12 @@ class Poller(QThread):
         mi_raw: dict[str, Any] = {}
         last_vehicle_type = ""
         # /hudmsg 是双游标增量接口(裸 GET 返回 400)
-        last_evt_id = 0
-        last_dmg_id = 0
+        last_evt_id = self.resume_evt_id
+        last_dmg_id = self.resume_dmg_id
         state_failure_at = None
         offline_at = None
-        chat_cursor = 0
-        chat_seeded = False
+        chat_cursor = self.resume_chat_cursor
+        chat_seeded = chat_cursor > 0
         chat_revision = -1
         next_chat = 0.0
 
@@ -223,12 +235,15 @@ class Poller(QThread):
                         continue
                     online = True
                     # 短时断连续用游标，避免旧 HUD 消息重播后被误判为新局。
-                    if offline_at is None or now - offline_at >= DEFAULT_OFFLINE_GRACE:
+                    # 接管游标后的首次连接不算"重新开始": 不许清零, 否则白接了
+                    if ((offline_at is None and not self._inherit_cursors)
+                            or (offline_at is not None and now - offline_at >= DEFAULT_OFFLINE_GRACE)):
                         last_evt_id = last_dmg_id = 0
                         seen_event_ids.clear()
                         last_mission_status = ""
                         chat_cursor = 0
                         chat_seeded = False
+                        self.resume_evt_id = self.resume_dmg_id = self.resume_chat_cursor = 0
                     offline_at = state_failure_at = None
                     self.connection_changed.emit(True)
                     if st:
@@ -406,6 +421,7 @@ class Poller(QThread):
                             seen_event_ids.add(e.id)
                         last_evt_id = max(last_evt_id, max((e.id for e in evs if e.stream == "events"), default=0))
                         last_dmg_id = max(last_dmg_id, max((e.id for e in evs if e.stream == "damage"), default=0))
+                        self.resume_evt_id, self.resume_dmg_id = last_evt_id, last_dmg_id
                         # 防止集合无限增长: 仅保留最近 400 条
                         if len(seen_event_ids) > 400:
                             seen_event_ids = set(sorted(seen_event_ids)[-400:])
@@ -452,6 +468,7 @@ class Poller(QThread):
                         messages = parse_chat(await client.fetch_gamechat(chat_cursor))
                         fresh = [message for message in messages if message.id > chat_cursor]
                         chat_cursor = max(chat_cursor, max((m.id for m in messages), default=0))
+                        self.resume_chat_cursor = chat_cursor
                         if chat_seeded and fresh:
                             self.radio_messages.emit(fresh, mi)
                             if self.chat_enabled:
