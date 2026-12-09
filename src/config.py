@@ -55,7 +55,7 @@ class ReplayCfg:
 @dataclass
 class IdentityCfg:
     """我自己是谁 —— 8111 不提供阵营与"哪个是我", 载具识别靠这个昵称从击杀文案反推敌友。
-    匹配忽略大小写/战队前缀/零宽分隔符, 所以填 examplepilot 也能命中 ^DEMO^ ExamplePilot。"""
+    匹配忽略大小写/战队前缀/零宽分隔符, 所以填 示例玩家 也能命中 ^DEMO^ 示例玩家。"""
     my_nick: str = ""
 
 

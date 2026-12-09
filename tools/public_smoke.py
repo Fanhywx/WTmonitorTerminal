@@ -79,6 +79,9 @@ def run():
             try:
                 window.show()
                 app.processEvents()
+                require(window.diagnostics_button.text() == "诊断", "诊断入口未显示")
+                require((resources / "诊断.cmd").is_file(), "独立诊断脚本未打包")
+                report["diagnostics"] = True
                 if version:
                     require(window.update_button.text() == "检查更新", "更新入口未显示")
                     require((resources / "install_update.ps1").is_file(), "更新辅助程序未打包")

@@ -10,11 +10,12 @@ import httpx
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QTextDocument
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QLabel, QMenu, QMessageBox, QPushButton, QTextBrowser, QVBoxLayout,
+    QApplication, QDialog, QDialogButtonBox, QLabel, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QTextBrowser,
+    QVBoxLayout,
 )
 
 from ..i18n import tr
-from .. import updater
+from .. import diagnostics, updater
 
 
 class ReleaseNotesView(QTextBrowser):
@@ -42,6 +43,24 @@ def notes_dialog(window, title, summary, notes):
     buttons.rejected.connect(dialog.reject)
     layout.addWidget(buttons)
     return dialog, buttons
+
+
+def show_diagnostics(window):
+    version = window.diagnostic_version or "source"
+    report = diagnostics.report(window.root, version)
+    dialog = QDialog(window)
+    dialog.setWindowTitle(tr("诊断"))
+    dialog.resize(660, 370)
+    layout = QVBoxLayout(dialog)
+    text = QPlainTextEdit(report, dialog)
+    text.setReadOnly(True)
+    layout.addWidget(text)
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, parent=dialog)
+    buttons.rejected.connect(dialog.reject)
+    copy = buttons.addButton(tr("复制诊断报告"), QDialogButtonBox.ButtonRole.ActionRole)
+    copy.clicked.connect(lambda: QApplication.clipboard().setText(report))
+    layout.addWidget(buttons)
+    dialog.exec()
 
 
 class UpdateButton(QPushButton):
@@ -104,10 +123,14 @@ class UpdateButton(QPushButton):
     def _report_previous_failure(self):
         status = self.window.root / ".wt-update-error.txt"
         try:
-            detail = status.read_text(encoding="utf-8")
-            status.unlink()
-        except OSError:
+            with status.open(encoding="utf-8") as stream:
+                detail = stream.read(4096)
+        except (OSError, UnicodeError):
             return
+        try:
+            status.replace(status.with_name(".wt-update-error.previous.txt"))
+        except OSError:
+            pass
         self._message(tr("上次更新未完成。"), detail)
 
     def _message(self, text, detail="", links=False, history=False):
@@ -199,6 +222,8 @@ class UpdateButton(QPushButton):
         try:
             self.helper = updater.launch_installer(self.work, self.resources)
         except (OSError, ValueError) as error:
+            diagnostics.record(self.window.root, "update-helper", "UPDATE_HELPER_START_FAILED", phase="helper",
+                               version=self.release.tag, error=error)
             self._message(tr("无法启动更新器。"), str(error), links=True)
             return
         self.phase = "install"
@@ -215,8 +240,11 @@ class UpdateButton(QPushButton):
                 self.timer.stop()
                 self.window.close()
             elif self.helper.poll() is not None or time.monotonic() > self.deadline:
-                if self.helper.poll() is None:
+                exit_code = self.helper.poll()
+                if exit_code is None:
                     self.helper.kill()
+                diagnostics.record(self.window.root, "update-helper", "UPDATE_HELPER_NO_RESPONSE", phase="helper",
+                                   version=self.release.tag, exit_code=exit_code)
                 (self.work / "accepted").unlink(missing_ok=True)
                 self._idle()
                 self._message(tr("更新器未能启动。请稍后重试，或手动下载更新。"), links=True)

@@ -1,22 +1,25 @@
 """Geometry for SPI guides in map coordinates."""
-from math import hypot, isfinite, radians, tan
+from math import atan2, degrees, hypot, isfinite
 
 from .mapobj import MapObj
 
 Point = tuple[float, float]
-COURSE_TOLERANCE = tan(radians(1.0))
+COURSE_TOLERANCE_DEG = 1.0
+RUNWAY_EXTENSION_METRES = 20_000.0
 
 
-def course_aligned(movement: Point, position: Point, target: Point) -> bool:
-    """Check whether the measured course points within 1° of the SPI in map pixels."""
+def course_error(movement: Point, target_delta: Point) -> float | None:
+    """Return the angle between the flight track and the line to the marker."""
+    if movement == (0, 0) or target_delta == (0, 0):
+        return None
     dx, dy = movement
-    tx, ty = target[0] - position[0], target[1] - position[1]
-    forward = dx * tx + dy * ty
-    return forward > 0 and abs(dx * ty - dy * tx) <= forward * COURSE_TOLERANCE
+    tx, ty = target_delta
+    return degrees(atan2(abs(dx * ty - dy * tx), dx * tx + dy * ty))
 
 
 def runway_approach(player: Point, target: Point, runways: list[MapObj],
-                    width: float, height: float) -> tuple[Point, Point] | None:
+                    width: float, height: float, *,
+                    metres_per_pixel: Point | None = None) -> tuple[Point, Point] | None:
     """Return the nearest friendly runway's visible outward extension, in scene pixels."""
     short_side = min(width, height)
     best_distance = float('inf')
@@ -47,7 +50,11 @@ def runway_approach(player: Point, target: Point, runways: list[MapObj],
     threshold = min((start, end), key=lambda p: (hypot(p[0] - player[0], p[1] - player[1]), p))
     if threshold == start:
         direction = (-direction[0], -direction[1])
-    return _clip_extension(threshold, direction, min(length * 5, short_side * .18), width, height)
+    extension = min(length * 5, short_side * .18)
+    if metres_per_pixel is not None:
+        mx, my = metres_per_pixel
+        extension = RUNWAY_EXTENSION_METRES / hypot(direction[0] * mx, direction[1] * my)
+    return _clip_extension(threshold, direction, extension, width, height)
 
 
 def _clip_extension(start: Point, direction: Point, length: float,

@@ -18,6 +18,7 @@ from zipfile import BadZipFile, ZipFile
 
 import httpx
 
+from . import diagnostics
 from .external_process import start_system_program
 from .i18n import tr
 
@@ -48,6 +49,12 @@ class UpdateError(Exception):
 
 class UpdateCancelled(UpdateError):
     pass
+
+
+class LocalReuseError(UpdateError):
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -298,12 +305,15 @@ def copy_verified_local(root, parts, target, size, digest, cancel):
     path = root
     for index, part in enumerate(parts):
         path = path / part
-        info = path.lstat()
+        try:
+            info = path.lstat()
+        except FileNotFoundError as error:
+            raise LocalReuseError("local-file-missing", "The installed program file is missing.") from error
         expected_type = stat.S_ISREG if index == len(parts) - 1 else stat.S_ISDIR
         if not expected_type(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise UpdateError("The installed program file is not a regular file on this path.")
+            raise LocalReuseError("local-file-invalid", "The installed program file is not a regular file on this path.")
     if info.st_size != size:
-        raise UpdateError("The installed program file has changed.")
+        raise LocalReuseError("local-file-size", "The installed program file has changed.")
     checksum = hashlib.sha256()
     target.parent.mkdir(parents=True, exist_ok=True)
     seen = 0
@@ -312,11 +322,11 @@ def copy_verified_local(root, parts, target, size, digest, cancel):
             check_cancel(cancel)
             seen += len(chunk)
             if seen > size:
-                raise UpdateError("The installed program file has changed.")
+                raise LocalReuseError("local-file-size", "The installed program file has changed.")
             checksum.update(chunk)
             out.write(chunk)
     if seen != size or checksum.hexdigest() != digest:
-        raise UpdateError("The installed program file checksum does not match.")
+        raise LocalReuseError("local-file-checksum", "The installed program file checksum does not match.")
 
 
 def read_light_manifest(archive):
@@ -386,37 +396,67 @@ def ensure_install_root(root, data_root):
             raise UpdateError(tr("程序文件与个人数据的位置有重叠，无法安全地自动更新。"))
 
 
+def _update_error_reason(error):
+    if isinstance(error, LocalReuseError):
+        return error.reason
+    if isinstance(error, OSError):
+        return "os-error"
+    if isinstance(error, (BadZipFile, ValueError, NotImplementedError)):
+        return "invalid-package"
+    return "update-error" if isinstance(error, UpdateError) else "other-error"
+
+
 def prepare(client, release, root, data_root, cancel, progress):
-    ensure_install_root(root, data_root)
-    if shutil.disk_usage(root).free < 4 * release.size:
-        raise UpdateError(tr("程序所在磁盘的可用空间不足。"))
-    work = Path(tempfile.mkdtemp(prefix=".wt-update-", dir=root))
+    version = release.tag
+    phase = "preflight"
+    mode = "light" if release.light else "full"
+    work = None
+    diagnostics.record(root, "update-prepare", "UPDATE_PREPARING", version=version, mode=mode)
     try:
+        ensure_install_root(root, data_root)
+        if shutil.disk_usage(root).free < 4 * release.size:
+            raise UpdateError(tr("程序所在磁盘的可用空间不足。"))
+        phase = "workspace"
+        work = Path(tempfile.mkdtemp(prefix=".wt-update-", dir=root))
         stage = work / "stage"
         package = work / "download.zip"
         if release.light:
             try:
+                phase = "light-download"
                 download(client, release.light, package, cancel, progress)
+                phase = "light-rebuild"
                 progress(0, 0)
                 extract_update(package, stage, release.tag, cancel, installed=root)
             except UpdateCancelled:
                 raise
-            except (OSError, UpdateError, ValueError, BadZipFile, NotImplementedError):
+            except (OSError, UpdateError, ValueError, BadZipFile, NotImplementedError) as error:
+                code = "UPDATE_LIGHT_DOWNLOAD_FAILED" if phase == "light-download" else "UPDATE_LIGHT_REBUILD_FAILED"
+                diagnostics.record(root, "update-fallback", code, version=version, phase=phase, error=error,
+                                   reason=_update_error_reason(error))
                 package.unlink(missing_ok=True)
                 if stage.exists():
                     shutil.rmtree(stage)
         if not stage.exists():
+            mode, phase = "full", "full-download"
             progress(0, release.size)
             download(client, release, package, cancel, progress)
+            phase = "full-extract"
             progress(0, 0)
             extract_update(package, stage, release.tag, cancel)
+        phase = "finalize"
         if release.notes:
             (work / NOTES_FILE).write_text(release.notes, encoding="utf-8")
         package.unlink()
         check_cancel(cancel)
+        diagnostics.record(root, "update-prepare", "UPDATE_PREPARED", version=version, mode=mode)
         return work
-    except BaseException:
-        shutil.rmtree(work, ignore_errors=True)
+    except BaseException as error:
+        if work is not None:
+            shutil.rmtree(work, ignore_errors=True)
+        if isinstance(error, Exception):
+            code = "UPDATE_CANCELLED" if isinstance(error, UpdateCancelled) else "UPDATE_PREPARE_FAILED"
+            diagnostics.record(root, "update-prepare", code, version=version, mode=mode, phase=phase, error=error,
+                               reason=_update_error_reason(error))
         raise
 
 

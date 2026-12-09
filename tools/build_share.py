@@ -28,6 +28,19 @@ from src import updater
 from src.agent.heatmaps import BUNDLED_HEATMAP_PACK, HeatmapArchive
 
 
+DIAGNOSTIC_SCRIPT = "诊断.cmd"
+UPDATE_INSTRUCTIONS = """WTMonitorTerminal 战术终端 · 程序更新包
+
+请在已安装的战术终端中点击「检查更新」，下载并校验后选择「安装新版」。完整程序更新包和轻量更新包均供这个功能使用。
+看到 light-update.json 表示这是轻量更新包。更新器会校验并复用旧版运行库来补齐新程序；直接解压到空目录会缺少运行文件。
+首次安装、手动重装或旧终端启动失败时，请下载不含 Update 的完整便携包。
+
+能打开终端时，从「检查更新」下方点击「诊断」，再选择「复制诊断报告」。
+无法打开时，在已安装目录双击「诊断.cmd」，也可以运行「_internal\\诊断.cmd」。脚本默认可只检查文件，也可按提示启动一次并记录退出代码。
+报告保存在 Windows 临时目录，脚本会显示保存位置。报告由用户自行复制或发送。
+"""
+
+
 def strip_local_audio_sections(source: str) -> str:
     kept = []
     inside = False
@@ -59,8 +72,13 @@ def public_config():
     return config
 
 
+def local_config():
+    path = ROOT / "config.yaml"
+    return load_config(path if path.is_file() else ROOT / "config.example.yaml")
+
+
 def sensitive_tokens():
-    nick = load_config(ROOT / "config.yaml").identity.my_nick
+    nick = local_config().identity.my_nick
     values = [nick, str(Path.home()), str(ROOT), Path.home().name]
     if os.environ.get("USERNAME"):
         values.append(os.environ["USERNAME"])
@@ -92,7 +110,7 @@ def bundle_maps(payload):
     from src.agent.bundled_maps import TASK_CROPS_UPDATE, public_layout_key
     from src.ui.map_library import THUMB_PX
 
-    root = ROOT / load_config(ROOT / "config.yaml").data_dir / "maps"
+    root = ROOT / local_config().data_dir / "maps"
     allowed = set()
     task_crops = {}
     for scene in sorted(root.iterdir()):
@@ -233,7 +251,11 @@ def archive_payload(payload, temporary_zip, *, program_only=False):
         for file in sorted(payload.rglob("*")):
             relative = file.relative_to(payload)
             if file.is_file() and (not program_only or relative.parts[0] in updater.UNITS):
-                archive.write(file, Path("WTMonitorTerminal") / relative)
+                name = Path("WTMonitorTerminal") / relative
+                if program_only and relative.as_posix() == "使用说明.txt":
+                    archive.writestr(name.as_posix(), UPDATE_INSTRUCTIONS.encode("utf-8-sig"))
+                else:
+                    archive.write(file, name)
     if program_only:
         updater.extract_update(temporary_zip, temporary_zip.parent / "validate-update",
                                updater.read_version(payload / "_internal"), Event())
@@ -252,6 +274,9 @@ def build_light_archive(payload, base_package, base_tag, target_tag, temporary_z
     updater.extract_update(base_package, baseline, base_tag, Event())
     previous = program_files(baseline)
     files = program_files(payload)
+    instructions = work / "update-instructions.txt"
+    instructions.write_text(UPDATE_INSTRUCTIONS, encoding="utf-8-sig", newline="")
+    files["使用说明.txt"] = instructions
     reuse = {}
     target = {name: (path.stat().st_size, file_sha256(path)) for name, path in files.items()}
     with zipfile.ZipFile(temporary_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
@@ -281,6 +306,7 @@ def main():
     parser.add_argument("--source-smoke", action="store_true", help="在隔离的公开版源码副本中自检，避免启动临时 EXE")
     parser.add_argument("--light-base", help="从指定已发布版本的程序更新包生成轻量包，例如 v1.1.5")
     parser.add_argument("--heatmaps", type=Path, help="经审查的 WT-Heatmaps WebP 数据包")
+    parser.add_argument("--output-dir", type=Path, help="构建产物目录，默认 release；轻量基线仍从 release 读取")
     args = parser.parse_args()
     if args.version and not re.fullmatch(r"v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", args.version):
         parser.error("版本号格式应为 v1.0.0 或 1.0.0")
@@ -291,24 +317,25 @@ def main():
     assert os.name == "nt" and struct.calcsize("P") == 8, "请使用 Windows 64 位 Python 构建"
     tag = args.tag
     release = ROOT / "release"
-    release.mkdir(exist_ok=True)
+    output_dir = args.output_dir.resolve() if args.output_dir else release
+    output_dir.mkdir(parents=True, exist_ok=True)
     basename = f"WTMonitorTerminal-{'v' + release_version if release_version else tag}-Windows-x64"
-    output = release / f"{basename}.zip"
-    update_output = release / updater.asset_name("v" + release_version) if release_version else None
+    output = output_dir / f"{basename}.zip"
+    update_output = output_dir / updater.asset_name("v" + release_version) if release_version else None
     target_tag = f"v{release_version}" if release_version else None
     light_output = None
     if args.light_base:
         base = updater.version_key(args.light_base)
         if not target_tag or not base or base >= updater.version_key(target_tag):
             parser.error("--light-base 必须是早于 --version 的正式版本")
-        light_output = release / updater.asset_name(target_tag, light=True)
+        light_output = output_dir / updater.asset_name(target_tag, light=True)
     for file in (output, update_output, light_output):
         if file and (file.exists() or file.with_suffix(".sha256").exists()):
             raise FileExistsError(f"不覆盖已有发布包或校验文件: {file.name}")
     work = ROOT / ".tmp" / ("share-build-" + tag + "-" + datetime.now().strftime("%H%M%S-%f"))
     stage = work / "source"
     stage.mkdir(parents=True)
-    nick = load_config(ROOT / "config.yaml").identity.my_nick
+    nick = local_config().identity.my_nick
     tokens = sensitive_tokens()
     # 白名单：只复制程序源码和手机网页，绝不复制项目目录、个人 assets 目录或 data。
     source_files = [ROOT / "main.py", *sorted((ROOT / "src").rglob("*.py")),
@@ -333,6 +360,9 @@ def main():
         public_config(), allow_unicode=True, sort_keys=False)
     (stage / "config.yaml").write_text(config, encoding="utf-8")
     package_data = [("config.yaml", "."), ("src/web/static", "src/web/static")]
+    script = (ROOT / "assets" / DIAGNOSTIC_SCRIPT).read_text(encoding="utf-8")
+    (stage / DIAGNOSTIC_SCRIPT).write_text(script, encoding="utf-8", newline="\r\n")
+    package_data.append((DIAGNOSTIC_SCRIPT, "."))
     for asset in ("assets/app.ico", "assets/fonts/rajdhani/Rajdhani-Bold.ttf",
                   "assets/fonts/rajdhani/OFL.txt"):
         destination = stage / asset
@@ -394,6 +424,7 @@ coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='WTMonitorTermina
     payload = work / "dist/WTMonitorTerminal"
     # 配置另放一份到 exe 同级，接收者可直接编辑；包内默认配置同样经过清理。
     shutil.copyfile(stage / "config.yaml", payload / "config.yaml")
+    shutil.copyfile(stage / DIAGNOSTIC_SCRIPT, payload / DIAGNOSTIC_SCRIPT)
     map_files = bundle_maps(payload) if args.include_maps else set()
     map_count = sum(path.name == "base.png" for path in map_files)
     includes_sun_city_update = release_version in {"1.1.1", "1.1.2", "1.1.3", "1.1.4", "1.1.5", "1.1.6"}
@@ -446,7 +477,12 @@ coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='WTMonitorTermina
 修复只允许 192.168.137.0/24 热点网段访问当前手机显示端口，规则会保留；换端口后需再次修复。
 默认未开启网络共享；无需向公网转发端口。
 
-{update_note}数据与隐私
+{update_note}诊断
+若终端能打开，点击「诊断」并选择「复制诊断报告」。若双击 EXE 报错，运行旁边的「诊断.cmd」。
+脚本会显示 UTF-8 文本报告的保存位置。按提示可额外启动终端一次，记录 Windows 退出代码。
+诊断报告只包含固定状态、版本号和错误代码，由用户自行复制发送。
+
+数据与隐私
 {maps_note}
 此包使用空白昵称和默认配置。个人方案、位置缓存、对局记录、日志和个人证书均排除在分享包之外。
 以后转发程序前请检查自己的 data 和改过的配置。
@@ -519,7 +555,7 @@ coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='WTMonitorTermina
         report["program_update"] = save_archive(update_zip, update_output)
     if light_output:
         report["light_update"] = {**save_archive(light_zip, light_output), **light_details}
-    (release / f"{basename}-validation.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    (output_dir / f"{basename}-validation.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
 
 

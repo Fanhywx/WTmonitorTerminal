@@ -2,6 +2,7 @@
 from io import BytesIO
 import logging
 from zipfile import BadZipFile
+from zlib import error as ZlibError
 
 from PIL import Image, ImageChops
 from PySide6.QtCore import QObject, QRectF, Qt, QThreadPool, Signal
@@ -86,6 +87,10 @@ class HeatmapLayer(QObject):
         self._pending = self._running = self._loaded = None
         self._decoded.connect(self._finish)
 
+    @property
+    def read_failed(self):
+        return self._pending is not None and self._loaded == self._pending and self._item.image is None
+
     def show_map(self, asset, placement, opacity, contrast, red, blue):
         if asset is None or placement is None:
             self._pending = self._loaded = None
@@ -116,7 +121,7 @@ class HeatmapLayer(QObject):
         def render():
             try:
                 image = _decode(*request)
-            except (OSError, ValueError, KeyError, BadZipFile, RuntimeError, SyntaxError, MemoryError):
+            except (OSError, ValueError, KeyError, BadZipFile, RuntimeError, SyntaxError, MemoryError, ZlibError):
                 log.warning("Could not load heatmap for %s", request[0].level, exc_info=True)
                 image = None
             try:

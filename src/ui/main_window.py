@@ -27,6 +27,7 @@ from ..agent.chat_translation import ChatTranslator
 from ..agent import mapimg
 from ..agent import mapstatics
 from ..agent import task_layout
+from .. import diagnostics
 from ..agent.heatmaps import HeatmapArchive, HeatmapPackStatus, heatmap_placement
 from ..agent.spawn_detection import MODES as SPAWN_MODES, layout_areas
 from ..agent.mapinfo import MapInfo
@@ -98,13 +99,15 @@ class NicknameLabel(ScrollingLabel):
 
 
 class MainWindow(FramelessWindow):
-    def __init__(self, cfg: Config, root: Path, parent=None, *, update_resources=None, update_version=None):
+    def __init__(self, cfg: Config, root: Path, parent=None, *, update_resources=None, update_version=None,
+                 diagnostic_version=None):
         data_root = root / cfg.data_dir
         ui_prefs = UiPrefs.load(data_root)
         set_language(ui_prefs.language)
         super().__init__(parent)
         self.cfg = cfg
         self.root = root
+        self.diagnostic_version = diagnostic_version
         self.update_button = None
         if update_resources and update_version:
             from .update_controls import UpdateButton
@@ -147,6 +150,9 @@ class MainWindow(FramelessWindow):
         self.ui_prefs = ui_prefs
         self._heatmaps = HeatmapArchive(self.data_root, update_resources or root)
         self._heatmap_target = (None, None, None, False)
+        self._heatmap_selection = None
+        self._failed_custom_heatmap = None
+        self._last_heatmap_diagnostic = None
         self.heatmap_status = ""
         self._chat_status = tr("已开启，等待外语消息")
         self._chat_translator = ChatTranslator(self)
@@ -381,8 +387,16 @@ class MainWindow(FramelessWindow):
         self.nickname_button.setToolTip(tr("设置自己的游戏昵称，用于本局敌友识别"))
         self.nickname_button.clicked.connect(self.edit_game_nickname)
         identity_row.addWidget(self.nickname_button)
+        from .update_controls import show_diagnostics
+        update_column = QVBoxLayout()
+        update_column.setSpacing(3)
         if self.update_button is not None:
-            identity_row.addWidget(self.update_button)
+            update_column.addWidget(self.update_button)
+        self.diagnostics_button = QPushButton(tr("诊断"))
+        self.diagnostics_button.setToolTip(tr("查看并复制诊断报告"))
+        self.diagnostics_button.clicked.connect(lambda: show_diagnostics(self))
+        update_column.addWidget(self.diagnostics_button, 0, Qt.AlignmentFlag.AlignRight)
+        identity_row.addLayout(update_column)
         context_layout.addLayout(identity_row)
         self.context_hint = QLabel(tr("等待地图"))
         self.context_hint.setObjectName("contextHint")
@@ -720,24 +734,51 @@ class MainWindow(FramelessWindow):
         prefs = self.ui_prefs
         enabled = prefs.heatmap_library if self._library_mode else prefs.heatmap_live
         level, info, texture, offline = self._heatmap_target
-        asset, pack_status = self._heatmaps.lookup(level) if enabled else (None, None)
+        selection = self._heatmaps.select(level, failed_custom=self._failed_custom_heatmap) if enabled else None
+        self._heatmap_selection = selection
+        asset = selection.asset if selection else None
         placement = heatmap_placement(asset, info, texture, offline=offline)
         self._heatmap_layer.show_map(asset, placement, prefs.heatmap_opacity, prefs.heatmap_contrast,
                                     prefs.heatmap_red, prefs.heatmap_blue)
-        if enabled and placement is None:
-            if pack_status is HeatmapPackStatus.MISSING:
-                self.heatmap_status = tr("未安装热力图数据包")
-            elif pack_status is HeatmapPackStatus.UNREADABLE:
-                self.heatmap_status = tr("热力图读取失败")
-            else:
+        if selection:
+            if selection.status is HeatmapPackStatus.MISSING:
+                self.heatmap_status = tr("热力图资源包缺失")
+                self._record_heatmap("HEATMAP_PACK_MISSING")
+            elif selection.status is HeatmapPackStatus.UNREADABLE:
+                self.heatmap_status = tr("热力图资源包损坏或无法读取")
+                self._record_heatmap("HEATMAP_IMAGE_READ_FAILED" if selection.reason == "custom-image-unreadable"
+                                     else "HEATMAP_PACK_UNREADABLE")
+            elif placement is None:
                 self.heatmap_status = tr("当前地图暂无热力图")
-        elif not enabled:
+                self._record_heatmap("HEATMAP_NO_MAP")
+            elif self._heatmap_layer.read_failed:
+                self.heatmap_status = tr("热力图资源包损坏或无法读取")
+                self._record_heatmap("HEATMAP_IMAGE_READ_FAILED")
+            else:
+                self._record_heatmap("HEATMAP_READY")
+        else:
             self.heatmap_status = ""
         self._refresh_heatmap_panels()
 
     def _heatmap_load_status(self, failed):
-        self.heatmap_status = tr("热力图读取失败") if failed else ""
+        selection = self._heatmap_selection
+        if failed and selection is not None and selection.source == "custom" and selection.asset is not None:
+            self._failed_custom_heatmap = selection.asset
+            self._refresh_heatmap()
+            return
+        self.heatmap_status = tr("热力图资源包损坏或无法读取") if failed else ""
+        if failed:
+            self._record_heatmap("HEATMAP_IMAGE_READ_FAILED")
         self._refresh_heatmap_panels()
+
+    def _record_heatmap(self, code):
+        if not self.diagnostic_version or self._heatmap_selection is None:
+            return
+        selection = self._heatmap_selection
+        event = code, selection.source, selection.reason
+        if event != self._last_heatmap_diagnostic:
+            self._last_heatmap_diagnostic = event
+            diagnostics.record(self.root, "heatmap", code, source=selection.source, reason=selection.reason)
 
     def _refresh_heatmap_panels(self):
         for key in ("map", "library"):
@@ -1216,10 +1257,12 @@ class MainWindow(FramelessWindow):
             if not self._map_locked and current is self._desktop_live_map:
                 self.map_view.set_map_info(mi)
         if mi.valid:
-            mm = mi.map_min; mM = mi.map_max
-            gs = mi.grid_steps
+            width_km = (mi.map_max[0] - mi.map_min[0]) / 1000
+            height_km = (mi.map_max[1] - mi.map_min[1]) / 1000
             self.statusBar().showMessage(
-                tr('战场 {0:.0f}x{1:.0f}km 网格{2:.0f}km', (mM[0] - mm[0]) * 100, (mM[1] - mm[1]) * 100, gs[0] * 100), 5000)
+                tr('战场 {0:.1f}×{1:.1f} km，网格 {2:.0f} m', width_km, height_km, mi.grid_steps[0]),
+                5000,
+            )
 
     def _on_indicators(self, att) -> None:
         """姿态交给叠加层；顺便把 `vehicle`(=/indicators 的 type) 喂给载具识别当"我开的是什么"。

@@ -18,6 +18,38 @@ $lock = $null
 $parentClosed = $false
 $child = $null
 $finish = $false
+$phase = 'lock'
+$targetVersion = 'unknown'
+$childExit = $null
+
+function Write-InstallDiagnostic([string]$code, $problem = $null) {
+    $temporary = $null
+    try {
+        $directory = Join-Path $root '.wt-diagnostics'
+        $null = [IO.Directory]::CreateDirectory($directory)
+        $target = Join-Path $directory 'update-install.json'
+        $temporary = Join-Path $directory ('update-install-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+        $event = @{ code = $code; phase = $phase; version = $targetVersion
+                    time_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+        if ($null -ne $childExit) { $event.exit_code = $childExit }
+        for ($failure = $problem; $failure; $failure = $failure.InnerException) {
+            if ($failure -is [ComponentModel.Win32Exception]) {
+                $event.winerror = $failure.NativeErrorCode
+                break
+            }
+        }
+        [IO.File]::WriteAllText($temporary, ($event | ConvertTo-Json -Compress))
+        if ([IO.File]::Exists($target)) { [IO.File]::Replace($temporary, $target, ($temporary + '.previous')) }
+        else { [IO.File]::Move($temporary, $target) }
+    } catch {
+        # Diagnostics must never block installation or recovery.
+    } finally {
+        if ($temporary) {
+            try { [IO.File]::Delete($temporary) } catch {}
+            try { [IO.File]::Delete($temporary + '.previous') } catch {}
+        }
+    }
+}
 
 function Move-Unit([string]$source, [string]$target) {
     for ($attempt = 0; $attempt -lt 10; $attempt++) {
@@ -46,6 +78,12 @@ function Start-Terminal([string]$ready = '') {
 
 try {
     $lock = [IO.File]::Open((Join-Path $root '.wt-update.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    $phase = 'parent'
+    try {
+        $versionPath = Join-Path $stage '_internal/update-version.txt'
+        $version = [IO.File]::ReadAllText($versionPath).Trim()
+        if ($version -cmatch '^v[0-9]{1,5}(\.[0-9]{1,5}){2}$') { $targetVersion = $version }
+    } catch {}
     $parent = [Diagnostics.Process]::GetProcessById([int]$env:WT_UPDATE_PARENT)
     $null = $parent.Handle
     if ([IO.File]::Exists($status)) { [IO.File]::Delete($status) }
@@ -68,6 +106,7 @@ try {
         }
     }
 
+    $phase = 'backup'
     $null = [IO.Directory]::CreateDirectory($backup)
     foreach ($unit in $units) {
         $old = Join-Path $root $unit
@@ -77,21 +116,30 @@ try {
         }
     }
     # Keep the entry point absent until the rest of the new program is in place.
+    $phase = 'replace'
     foreach ($unit in @($units[1], $units[2], $units[3], $units[0])) {
         Move-Unit (Join-Path $stage $unit) (Join-Path $root $unit)
         $installed += $unit
     }
     $ready = Join-Path $work 'ready'
+    $phase = 'launch'
     $child = Start-Terminal $ready
+    $phase = 'ready'
     $deadline = [DateTime]::UtcNow.AddSeconds(60)
     while (![IO.File]::Exists($ready)) {
-        if ($child.WaitForExit(150)) { throw 'The new version exited before opening its window.' }
+        if ($child.WaitForExit(150)) {
+            $childExit = $child.ExitCode
+            throw 'The new version exited before opening its window.'
+        }
         if ([DateTime]::UtcNow -gt $deadline) { throw 'The new version did not finish starting.' }
     }
+    Write-InstallDiagnostic 'UPDATE_INSTALL_OK'
     $finish = $true
 } catch {
-    $problem = $_.Exception.Message
+    $failure = $_.Exception
+    $problem = $failure.Message
     if ($lock) {
+        $revert = $moved.Count -gt 0 -or $installed.Count -gt 0
         try {
             if ($child -and !$child.HasExited) {
                 $child.Kill()
@@ -105,11 +153,22 @@ try {
                 $unit = $moved[$i]
                 Move-Unit (Join-Path $backup $unit) (Join-Path $root $unit)
             }
-            [IO.File]::WriteAllText($status, $problem)
-            if ($parentClosed) { $null = Start-Terminal }
-            $finish = $parentClosed
         } catch {
+            Write-InstallDiagnostic 'UPDATE_ROLLBACK_FAILED' $failure
             [IO.File]::WriteAllText($status, "$problem`r`nRecovery: $backup`r`n$($_.Exception.Message)")
+            exit 1
+        }
+        try { [IO.File]::WriteAllText($status, $problem) } catch {}
+        if ($revert) { Write-InstallDiagnostic 'UPDATE_ROLLBACK_OK' $failure }
+        else { Write-InstallDiagnostic 'UPDATE_INSTALL_FAILED' $failure }
+        if ($parentClosed) {
+            try {
+                $null = Start-Terminal
+                $finish = $true
+            } catch {
+                Write-InstallDiagnostic 'UPDATE_ROLLBACK_RESTART_FAILED' $_.Exception
+                [IO.File]::AppendAllText($status, "`r`n$($_.Exception.Message)")
+            }
         }
     }
     exit 1

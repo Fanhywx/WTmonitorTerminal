@@ -3,8 +3,6 @@ import shutil
 import sys
 from pathlib import Path
 
-from PySide6.QtWidgets import QApplication
-
 
 def app_root() -> Path:
     """程序根目录: 源码运行时是 main.py 所在目录, 打包成 exe 后是 **exe 所在目录**。
@@ -41,39 +39,73 @@ def ensure_config() -> Path:
 ROOT = app_root()
 sys.path.insert(0, str(ROOT))
 
-from src.ui.main_window import MainWindow
-from src.ui.theme import app_qss
-from src.config import load_config
-from src.agent.bundled_maps import install_sun_city, install_task_crops
-from src.updater import mark_started, read_version
+from src import diagnostics
 
 
 def main() -> int:
-    cfg = load_config(ensure_config())
-    app = QApplication(sys.argv)
-    app.setApplicationName("WTMonitorTerminal")
-    _icon = resource_root() / "assets" / "app.ico"
-    if not _icon.is_file():
-        _icon = ROOT / "assets" / "app.ico"
-    if _icon.is_file():                    # 窗口/任务栏图标(与 exe 图标同一个文件)
-        from PySide6.QtGui import QIcon
-        app.setWindowIcon(QIcon(str(_icon)))
-    app.setStyleSheet(app_qss())
     resources = resource_root()
-    install_sun_city(ROOT / cfg.data_dir, resources)
-    install_task_crops(ROOT / cfg.data_dir, resources)
-    version = read_version(resources) if getattr(sys, "frozen", False) else None
-    win = MainWindow(cfg, root=ROOT, update_resources=resources, update_version=version)
-    app.aboutToQuit.connect(win.phone_mirror.stop)
-    win.show()
-    from PySide6.QtCore import QTimer
-    def notify_started():
-        notes = mark_started()
-        if notes is not None and win.update_button is not None:
-            win.update_button.report_installed(notes)
+    frozen = getattr(sys, "frozen", False)
+    diagnostic_version = diagnostics.app_version(resources) if frozen else "source"
+    phase = "imports"
+    diagnostics.record(ROOT, "startup", "START_IMPORTS", phase=phase, version=diagnostic_version)
+    try:
+        from PySide6.QtCore import QTimer
+        from PySide6.QtGui import QIcon
+        from PySide6.QtWidgets import QApplication
+        from src.agent.bundled_maps import install_sun_city, install_task_crops
+        from src.config import load_config
+        from src.ui.main_window import MainWindow
+        from src.ui.theme import app_qss
+        from src.updater import mark_started, read_version
 
-    QTimer.singleShot(0, notify_started)
-    return app.exec()
+        phase = "config"
+        diagnostics.record(ROOT, "startup", "START_CONFIG", phase=phase, version=diagnostic_version)
+        cfg = load_config(ensure_config())
+
+        phase = "qt"
+        diagnostics.record(ROOT, "startup", "START_QT", phase=phase, version=diagnostic_version)
+        app = QApplication(sys.argv)
+        app.setApplicationName("WTMonitorTerminal")
+        icon = resources / "assets" / "app.ico"
+        if not icon.is_file():
+            icon = ROOT / "assets" / "app.ico"
+        if icon.is_file():
+            app.setWindowIcon(QIcon(str(icon)))
+        app.setStyleSheet(app_qss())
+
+        phase = "resources"
+        diagnostics.record(ROOT, "startup", "START_RESOURCES", phase=phase, version=diagnostic_version)
+        install_sun_city(ROOT / cfg.data_dir, resources)
+        install_task_crops(ROOT / cfg.data_dir, resources)
+        version = read_version(resources) if frozen else None
+
+        phase = "window"
+        diagnostics.record(ROOT, "startup", "START_WINDOW", phase=phase, version=diagnostic_version)
+        win = MainWindow(cfg, root=ROOT, update_resources=resources, update_version=version,
+                         diagnostic_version=diagnostic_version)
+        app.aboutToQuit.connect(win.phone_mirror.stop)
+        win.show()
+
+        def notify_started():
+            diagnostics.record(ROOT, "startup", "START_READY", version=diagnostic_version)
+            notes = mark_started()
+            if notes is not None:
+                diagnostics.record(ROOT, "update-install", "UPDATE_NEW_VERSION_READY", version=diagnostic_version)
+                if win.update_button is not None:
+                    win.update_button.report_installed(notes)
+
+        phase = "event-loop"
+        QTimer.singleShot(0, notify_started)
+        exit_code = app.exec()
+        if exit_code:
+            for topic in ("startup", "startup-failure"):
+                diagnostics.record(ROOT, topic, "START_EXIT_NONZERO", phase=phase, version=diagnostic_version,
+                                   exit_code=exit_code)
+        return exit_code
+    except Exception as error:
+        for topic in ("startup", "startup-failure"):
+            diagnostics.record(ROOT, topic, "START_FAILED", phase=phase, version=diagnostic_version, error=error)
+        raise
 
 
 if __name__ == "__main__":

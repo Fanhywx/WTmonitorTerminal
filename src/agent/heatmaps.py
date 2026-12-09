@@ -33,6 +33,7 @@ class HeatmapAsset:
     size: tuple[int, int]
     length: int
     bounds: tuple[float, float, float, float] | None
+    revision: tuple[int, int, int] | None = None
 
     @property
     def member(self):
@@ -49,37 +50,71 @@ class HeatmapAsset:
         return payload
 
 
+@dataclass(frozen=True)
+class HeatmapSelection:
+    status: HeatmapPackStatus
+    asset: HeatmapAsset | None = None
+    source: str = "none"
+    reason: str | None = None
+
+
 class HeatmapArchive:
     def __init__(self, data_root: Path, resources: Path | None = None):
         self.path = data_root / HEATMAP_PACK
         self.bundled_path = resources / BUNDLED_HEATMAP_PACK if resources is not None else None
-        self._signature = None
-        self._assets = None
+        self._cache = {}
 
     def find(self, level):
         return self.lookup(level)[0]
 
     def lookup(self, level) -> tuple[HeatmapAsset | None, HeatmapPackStatus]:
         """Return the map asset and the status of the archive used to look it up."""
-        try:
-            pack = self.path if self.path.is_file() else self.bundled_path or self.path
-            stat = pack.stat()
-        except OSError as error:
-            self._signature = None
-            self._assets = None
-            if isinstance(error, (FileNotFoundError, NotADirectoryError)):
-                return None, HeatmapPackStatus.MISSING
-            return None, HeatmapPackStatus.UNREADABLE
-        signature = pack, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
-        if self._signature != signature:
-            self._assets = self._read_manifest(pack)
-            self._signature = signature
-        if self._assets is None:
-            return None, HeatmapPackStatus.UNREADABLE
-        asset = self._assets.get(level) if isinstance(level, str) else None
-        return asset, HeatmapPackStatus.READY
+        selection = self.select(level)
+        return selection.asset, selection.status
 
-    def _read_manifest(self, pack):
+    def select(self, level, *, failed_custom=None):
+        custom_status, custom_asset = self._lookup(self.path, level)
+        custom_read_failed = custom_asset is not None and custom_asset == failed_custom
+        if custom_status is HeatmapPackStatus.READY and not custom_read_failed:
+            return HeatmapSelection(custom_status, custom_asset, "custom")
+
+        bundled_status, bundled_asset = self._lookup(self.bundled_path, level)
+        if bundled_status is HeatmapPackStatus.READY and (not custom_read_failed or bundled_asset is not None):
+            reason = None
+            if custom_read_failed:
+                reason = "custom-image-unreadable"
+            elif custom_status is HeatmapPackStatus.UNREADABLE:
+                reason = "custom-pack-unreadable"
+            return HeatmapSelection(bundled_status, bundled_asset, "bundled", reason)
+        if custom_read_failed:
+            return HeatmapSelection(HeatmapPackStatus.UNREADABLE, source="custom", reason="custom-image-unreadable")
+        if custom_status is HeatmapPackStatus.UNREADABLE:
+            return HeatmapSelection(custom_status, source="custom")
+        if bundled_status is HeatmapPackStatus.UNREADABLE:
+            return HeatmapSelection(bundled_status, source="bundled")
+        return HeatmapSelection(HeatmapPackStatus.MISSING)
+
+    def _lookup(self, pack, level):
+        if pack is None:
+            return HeatmapPackStatus.MISSING, None
+        try:
+            stat = pack.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            self._cache.pop(pack, None)
+            return HeatmapPackStatus.MISSING, None
+        except OSError:
+            self._cache.pop(pack, None)
+            return HeatmapPackStatus.UNREADABLE, None
+        revision = stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+        cached_revision, assets = self._cache.get(pack, (None, None))
+        if cached_revision != revision:
+            assets = self._read_manifest(pack, revision)
+            self._cache[pack] = revision, assets
+        if assets is None:
+            return HeatmapPackStatus.UNREADABLE, None
+        return HeatmapPackStatus.READY, assets.get(level) if isinstance(level, str) else None
+
+    def _read_manifest(self, pack, revision):
         try:
             with ZipFile(pack) as archive:
                 entry = archive.getinfo("manifest.json")
@@ -88,14 +123,16 @@ class HeatmapArchive:
                 manifest = json.loads(archive.read(entry))
             if manifest.get("schema_version") != 1:
                 return None
-            return {
-                asset.level: asset for level, entry in manifest["images"].items()
-                if (asset := self._parse_asset(pack, level, entry)) is not None
+            images = manifest["images"]
+            assets = {
+                asset.level: asset for level, entry in images.items()
+                if (asset := self._parse_asset(pack, level, entry, revision)) is not None
             }
-        except (OSError, BadZipFile, KeyError, AttributeError, ValueError, TypeError, RuntimeError, ZlibError):
+            return assets if len(assets) == len(images) else None
+        except (OSError, BadZipFile, KeyError, AttributeError, ValueError, TypeError, RuntimeError, OverflowError, ZlibError):
             return None
 
-    def _parse_asset(self, pack, level, entry):
+    def _parse_asset(self, pack, level, entry, revision):
         if not _LEVEL.fullmatch(level) or not isinstance(entry, dict):
             return None
         if entry.get("file") != f"images/{level}.webp":
@@ -114,7 +151,7 @@ class HeatmapArchive:
                 and bounds[2] > bounds[0] and bounds[3] > bounds[1]):
             bounds = None
         return HeatmapAsset(pack, level, digest, (width, height), length,
-                            tuple(bounds) if bounds else None)
+                            tuple(bounds) if bounds else None, revision)
 
 
 def heatmap_placement(asset, info, public_image, *, offline=False):
