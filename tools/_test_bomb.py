@@ -43,6 +43,7 @@ def main() -> int:
     set_language("zh-CN")   # 断言的是中文文案, 不随系统语言变
     mv = MapView(FakeWin())
     mv.resize(620, 620)
+    mv.set_online(True)
     info = MapInfo(valid=True, grid_zero=(0.0, 0.0), grid_size=(100000.0, 100000.0),
                    grid_steps=(100000.0, 100000.0),
                    map_min=(-50000.0, -50000.0), map_max=(50000.0, 50000.0))

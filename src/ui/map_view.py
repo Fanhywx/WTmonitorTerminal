@@ -1992,6 +1992,7 @@ class MapView(QGraphicsView):
         if not markers:
             return
         if (self._base is None or self._objs_stale or self._public_layout
+                or not getattr(self.overlay, "_online", False)
                 or getattr(self.win, "_map_locked", False)):
             for item in markers:
                 item.set_info("")
@@ -2177,6 +2178,8 @@ class MapView(QGraphicsView):
         width, height = self._img_w, self._img_h
         item.setPos(x * width, y * height)
         item.setToolTip(tr('[轰炸目标] ({0:.3f},{1:.3f})', x, y))
+        # 断线/过期帧重绘时不能再把倒计时和引导线画回来: 它们只对实时数据有意义。
+        live = bool(getattr(self.overlay, "_online", False)) and not self._objs_stale
         parts: list[str] = []
         color = "#ffd23f"
         player = next((o for o in objs if o.is_player and not o.is_segment), None)
@@ -2198,8 +2201,8 @@ class MapView(QGraphicsView):
                 self._metre_vector(*movement),
                 self._metre_vector(*position),
                 self._metre_vector(*target))
-            color = "#63e68a" if aligned else "#ffd23f"
-            if position != target:
+            color = "#63e68a" if (live and aligned) else "#ffd23f"
+            if live and position != target:
                 pen = QPen(QColor(color), 1.5)
                 pen.setCosmetic(True)
                 line = self._scene.addLine(*position, *target, pen)
@@ -2209,7 +2212,8 @@ class MapView(QGraphicsView):
         if self._bomb_attached:
             parts.insert(0, tr("轰炸点"))
         item.set_info(" · ".join(parts), color)
-        item.set_time(self._release_countdown_text(player, x, y) if player is not None else "")
+        item.set_time(self._release_countdown_text(player, x, y)
+                      if player is not None and live else "")
 
     def _add_fire_control(self, o: MapObj) -> FireControlMarker:
         item = FireControlMarker(self._fire_control_red)

@@ -62,6 +62,9 @@ class _OldPoller:
     def wait(self, ms=None):
         return True
 
+    def stop(self):
+        pass
+
 
 class _StuckPoller:
     def isRunning(self):
@@ -122,6 +125,34 @@ def test_reconnect_timeout_keeps_old_thread() -> None:
     print("test_reconnect_timeout_keeps_old_thread OK")
 
 
+def test_reconnect_after_retired_thread_exited() -> None:
+    """超时放弃后旧线程自己退出了: 再点刷新必须放行, 不能永远卡在"正在等待"."""
+    fake = types.SimpleNamespace()
+    old = _OldPoller()
+    fake.poller = old
+    fake._retiring_poller = old
+    fake._online = False
+    fake._reconnect_overdue = True
+    fake._reconnect_deadline = 0.0
+    fake._reconnect_busy_until = 0.0
+    fake._reconnect_timer = _Timer()
+    fake.reconnect_button = _Button()
+    fake.created = []
+    fake._create_poller = lambda prev=None: fake.created.append(prev)
+    fake._refresh_context = lambda: None
+    fake.statusBar = lambda: _Bar()
+
+    MainWindow.reconnect_now(fake)          # 旧线程已退出 → 不该被挡住
+    assert fake._reconnect_timer.running, "旧线程已退出, 刷新按钮却还卡在等待"
+    assert fake._retiring_poller is old, "重新排队时丢了对旧线程的引用"
+
+    fake._reconnect_busy_until = 0.0        # 跳过 MIN_BUSY 等待
+    MainWindow._poll_reconnect(fake)
+    assert fake.created == [None], fake.created   # 离线刷新不接游标
+    assert fake._retiring_poller is None
+    print("test_reconnect_after_retired_thread_exited OK")
+
+
 def test_fallback_uses_map_extent_not_grid_size() -> None:
     """备用比例要用底图覆盖范围(map_min/map_max), 不是有效战区 grid_size。"""
     app = QApplication.instance() or QApplication(sys.argv)
@@ -165,6 +196,7 @@ def test_offline_clears_countdown() -> None:
     app = QApplication.instance() or QApplication(sys.argv)
     mv = MapView(FakeWin())
     mv.resize(620, 620)
+    mv.set_online(True)
     info = MapInfo(valid=True, grid_zero=(0.0, 0.0), grid_size=(100000.0, 100000.0),
                    grid_steps=(100000.0, 100000.0))
     img = QImage(512, 512, QImage.Format_RGB32)
@@ -180,6 +212,10 @@ def test_offline_clears_countdown() -> None:
     assert mv._bomb_items and mv._bomb_items[0].time_text(), "倒计时没出来，前置条件不成立"
     mv.set_online(False)
     assert mv._bomb_items[0].time_text() == "", "断线后还挂着投放倒计时"
+    # 切显示设置会走 _refresh_bomb_target 重绘: 不能把倒计时/引导线又画回来
+    mv._refresh_bomb_target(mv.last_objects())
+    assert mv._bomb_items[0].time_text() == "", "断线重绘又把倒计时画回来了"
+    assert not mv._bomb_guides, "断线重绘又把引导线画回来了"
     print("test_offline_clears_countdown OK")
 
 
@@ -219,6 +255,7 @@ def test_bearing_uses_grid_aspect() -> None:
 if __name__ == "__main__":
     test_reconnect_twice()
     test_reconnect_timeout_keeps_old_thread()
+    test_reconnect_after_retired_thread_exited()
     test_fallback_uses_map_extent_not_grid_size()
     test_bogus_map_extent_ignored()
     test_offline_clears_countdown()

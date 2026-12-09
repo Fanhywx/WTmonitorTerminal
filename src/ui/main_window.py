@@ -1691,8 +1691,12 @@ class MainWindow(FramelessWindow):
         "重新拉一遍数据"。重连间隔小于对局去抖窗口, 在线刷新不会清空本局识别。
         """
         if self._retiring_poller is not None:
-            self.statusBar().showMessage(tr("正在等待旧轮询线程退出…"), 2000)
-            return                                  # 上一次刷新还没收尾
+            if self._retiring_poller.isRunning():
+                self.statusBar().showMessage(tr("正在等待旧轮询线程退出…"), 2000)
+                return                              # 上一次刷新还没收尾
+            # 上一次超时放弃后旧线程可能已经自己退出了: 允许直接重试,
+            # 否则按钮会永远卡在"正在等待旧轮询线程退出"。
+            self._retiring_poller = None
         self._reconnect_overdue = False
         self._retiring_poller = self.poller
         now = time.monotonic()
