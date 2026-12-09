@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import math
+import os
 import sys
+
+# 无显示服务器的 CI 上也能跑: 必须在建 QApplication 之前设置
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]

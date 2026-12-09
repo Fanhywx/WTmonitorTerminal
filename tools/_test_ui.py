@@ -1,7 +1,11 @@
 """界面自测: 侧栏勾选框 + 中键设置/清除火控点（不需要游戏）。"""
 from __future__ import annotations
 
+import os
 import sys
+
+# 无显示服务器的 CI 上也能跑: 必须在建 QApplication 之前设置
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import tempfile
 from dataclasses import replace
 from pathlib import Path

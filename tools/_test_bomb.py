@@ -1,7 +1,11 @@
 """离线自测: 轰炸目标吸附 bombing_point + 角度解算（不需要游戏）。"""
 from __future__ import annotations
 
+import os
 import sys
+
+# 无显示服务器的 CI 上也能跑: 必须在建 QApplication 之前设置
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,6 +18,7 @@ from PySide6.QtWidgets import QApplication
 from src.agent.mapinfo import MapInfo
 from src.agent.telemetry import Attitude, StateSample
 from src.agent.mapobj import MapObj
+from src.i18n import set_language
 from src.ui.map_view import MapView
 
 
@@ -35,6 +40,7 @@ def bomb_point(x, y):
 
 def main() -> int:
     app = QApplication.instance() or QApplication(sys.argv)
+    set_language("zh-CN")   # 断言的是中文文案, 不随系统语言变
     mv = MapView(FakeWin())
     mv.resize(620, 620)
     info = MapInfo(valid=True, grid_zero=(0.0, 0.0), grid_size=(100000.0, 100000.0),

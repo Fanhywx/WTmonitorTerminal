@@ -1,7 +1,11 @@
 """PR 评审回归: 重连可重复触发 / 断线清掉投放倒计时 / 长方形格子纵向距离不缩水。"""
 from __future__ import annotations
 
+import os
 import sys
+
+# 无显示服务器的 CI 上也能跑: 必须在建 QApplication 之前设置
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import types
 from pathlib import Path
 
